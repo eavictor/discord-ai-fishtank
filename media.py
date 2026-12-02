@@ -1,0 +1,201 @@
+"""Image preparation and speech-to-text for Discord attachments."""
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import logging
+from pathlib import PurePosixPath
+
+import aiohttp
+import openai
+from PIL import Image
+
+from config import TranscriptionConfig
+
+log = logging.getLogger(__name__)
+
+IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+VIDEO_EXT = {".mp4", ".mov", ".m4v", ".mkv", ".avi"}   # .webm is usually a voice clip unless Discord says video/
+VIDEO_TYPES = {".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime", ".mkv": "video/x-matroska",
+               ".avi": "video/x-msvideo", ".webm": "video/webm"}
+AUDIO_EXT = {".ogg", ".oga", ".opus", ".mp3", ".wav", ".m4a", ".flac", ".aac", ".webm"}
+MAX_DOWNLOAD = 25 * 1024 * 1024
+
+
+def _ext(name: str) -> str:
+    return PurePosixPath(name.split("?")[0]).suffix.lower()
+
+
+def is_image(filename: str, content_type: str | None) -> bool:
+    return (content_type or "").startswith("image/") or _ext(filename) in IMAGE_EXT
+
+
+def is_audio(filename: str, content_type: str | None) -> bool:
+    if (content_type or "").startswith("video/"):
+        return False
+    return (content_type or "").startswith("audio/") or _ext(filename) in AUDIO_EXT
+
+
+def is_video(filename: str, content_type: str | None) -> bool:
+    return (content_type or "").startswith("video/") or _ext(filename) in VIDEO_EXT
+
+
+def video_media_type(filename: str, content_type: str | None) -> str:
+    if (content_type or "").startswith("video/"):
+        return content_type.split(";")[0].strip()
+    return VIDEO_TYPES.get(_ext(filename), "video/mp4")
+
+
+def _encode(img: Image.Image, max_side: int) -> tuple[str, str]:
+    has_alpha = img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info)
+    img = img.convert("RGBA" if has_alpha else "RGB")
+    if max(img.size) > max_side:
+        img.thumbnail((max_side, max_side), Image.LANCZOS)
+    buf = io.BytesIO()
+    if has_alpha:
+        img.save(buf, "PNG", optimize=True)
+        media_type = "image/png"
+    else:
+        img.save(buf, "JPEG", quality=85)
+        media_type = "image/jpeg"
+    return media_type, base64.b64encode(buf.getvalue()).decode()
+
+
+def _clock(t: float) -> str:
+    return f"{int(t) // 60}:{int(t) % 60:02d}"
+
+
+def contact_sheet(frames: list[tuple[float, str, str]], max_side: int = 1568) -> tuple[str, str]:
+    """All frames in one image (left to right, top to bottom), each stamped with its time: for servers that take
+    only a few images per request."""
+    from PIL import ImageDraw, ImageFont
+    imgs = [Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB") for _, _, b64 in frames]
+    cols = 1 if len(imgs) == 1 else 2 if len(imgs) <= 4 else 3
+    rows = -(-len(imgs) // cols)
+    cw = max(i.width for i in imgs)
+    ch = max(i.height for i in imgs)
+    sheet = Image.new("RGB", (cols * cw + (cols - 1) * 8, rows * ch + (rows - 1) * 8), "black")
+    try:
+        font = ImageFont.load_default(size=max(20, ch // 12))
+    except TypeError:   # Pillow < 10.1
+        font = ImageFont.load_default()
+    draw = ImageDraw.Draw(sheet)
+    for k, (img, (t, _, _)) in enumerate(zip(imgs, frames)):
+        x, y = (k % cols) * (cw + 8), (k // cols) * (ch + 8)
+        sheet.paste(img, (x + (cw - img.width) // 2, y + (ch - img.height) // 2))
+        label = f" {k + 1}. {_clock(t)} "
+        box = draw.textbbox((x, y), label, font=font)
+        draw.rectangle(box, fill="black")
+        draw.text((x, y), label, fill="yellow", font=font)
+    return _encode(sheet, max_side)
+
+
+def prepare_video(raw: bytes, count: int, max_side: int = 1024) -> tuple[str, list, tuple | None, str]:
+    """Blocking (run it off the event loop): (base64 of the whole video, frames, contact sheet, error or "")."""
+    b64 = base64.b64encode(raw).decode()
+    try:
+        frames = video_frames(raw, count, max_side)
+        return b64, frames, contact_sheet(frames) if len(frames) > 1 else None, ""
+    except Exception as e:  # noqa: BLE001
+        return b64, [], None, str(e)
+
+
+def video_frames(raw: bytes, count: int, max_side: int = 1024) -> list[tuple[float, str, str]]:
+    """`count` evenly spaced frames of a video: [(seconds, media_type, base64)]. Needs PyAV (pip install av)."""
+    try:
+        import av  # type: ignore
+    except ImportError as e:
+        raise RuntimeError("影片截圖需要先 pip install av") from e
+    out: list[tuple[float, str, str]] = []
+    with av.open(io.BytesIO(raw)) as box:
+        if not box.streams.video:
+            raise ValueError("這個檔案沒有畫面（可能是純音訊）")
+        stream = box.streams.video[0]
+        stream.thread_type = "AUTO"
+        if stream.duration is not None and stream.time_base is not None:
+            duration = float(stream.duration * stream.time_base)
+        else:
+            duration = (box.duration or 0) / 1_000_000
+        if duration <= 0:   # unknown length: just take the first frames that decode
+            for frame in box.decode(stream):
+                out.append((float(frame.time or 0), *_encode(frame.to_image(), max_side)))
+                if len(out) >= count:
+                    break
+            return out
+        count = max(1, min(count, int(duration * 2)))   # a 0.5 s clip doesn't need 6 near-identical frames
+        last_t = -1.0
+        for i in range(count):
+            at = duration * (i + 0.5) / count   # middle of each slice: skips black first/last frames
+            box.seek(int(at / stream.time_base), stream=stream, backward=True, any_frame=False)
+            pick = None
+            for frame in box.decode(stream):
+                pick = frame                    # past the end (or a single-frame clip): keep the last one seen
+                if float(frame.time or 0) + 0.001 >= at:
+                    break
+            if pick is None:
+                break
+            t = float(pick.time or 0)
+            if t > last_t:                      # the same frame twice adds nothing
+                out.append((t, *_encode(pick.to_image(), max_side)))
+                last_t = t
+    return out
+
+
+def prepare_image(raw: bytes, max_side: int = 1568) -> tuple[str, str]:
+    """Normalise any image to JPEG/PNG within max_side. Returns (media_type, base64)."""
+    img = Image.open(io.BytesIO(raw))
+    img.seek(0)  # first frame of animated gif/webp
+    return _encode(img, max_side)
+
+
+async def download(url: str, session: aiohttp.ClientSession) -> bytes | None:
+    try:
+        async with session.get(url, timeout=aiohttp.ClientTimeout(total=30)) as r:
+            if r.status != 200 or (r.content_length or 0) > MAX_DOWNLOAD:
+                return None
+            data = await r.content.read(MAX_DOWNLOAD + 1)
+            return None if len(data) > MAX_DOWNLOAD else data
+    except Exception as e:  # noqa: BLE001
+        log.warning("下載失敗 %s: %s", url, e)
+        return None
+
+
+class Transcriber:
+    def __init__(self, cfg: TranscriptionConfig):
+        self.cfg = cfg
+        self._local_model = None
+        self._client: openai.AsyncOpenAI | None = None
+
+    @property
+    def enabled(self) -> bool:
+        return self.cfg.mode != "disabled"
+
+    async def transcribe(self, data: bytes, filename: str) -> str:
+        if self.cfg.mode == "openai":
+            if self._client is None:
+                self._client = openai.AsyncOpenAI(api_key=self.cfg.api_key or "none",
+                                                  base_url=self.cfg.base_url or None, timeout=120)
+            kwargs = {"model": self.cfg.model, "file": (filename, data)}
+            if self.cfg.language:
+                kwargs["language"] = self.cfg.language
+            resp = await self._client.audio.transcriptions.create(**kwargs)
+            return (getattr(resp, "text", None) or str(resp)).strip()
+        if self.cfg.mode == "local":
+            return await asyncio.to_thread(self._transcribe_local, data)
+        return ""
+
+    def _transcribe_local(self, data: bytes) -> str:
+        if self._local_model is None:
+            try:
+                from faster_whisper import WhisperModel  # type: ignore
+            except ImportError as e:
+                raise RuntimeError("本地語音辨識需要先 pip install faster-whisper") from e
+            log.info("載入 faster-whisper 模型 %s ...", self.cfg.local_model)
+            self._local_model = WhisperModel(self.cfg.local_model, device=self.cfg.local_device)
+        segments, _ = self._local_model.transcribe(io.BytesIO(data), language=self.cfg.language or None)
+        return "".join(s.text for s in segments).strip()
+
+    async def close(self) -> None:
+        if self._client is not None:
+            await self._client.close()

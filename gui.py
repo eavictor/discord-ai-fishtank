@@ -1,0 +1,1913 @@
+"""PySide6 settings editor + bot control panel."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+
+import yaml
+from functools import partial
+
+from PySide6.QtCore import QEventLoop, QObject, Qt, QTime, QTimer, Signal
+from PySide6.QtGui import QAction, QCursor, QFont, QKeySequence, QTextCursor
+from PySide6.QtWidgets import (
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QGroupBox, QHBoxLayout,
+    QFileDialog, QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
+    QSizePolicy, QSpinBox, QTimeEdit, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+)
+
+from bot import next_scheduled_time, update_memories
+from log_setup import setup_logging
+from config import AppConfig, PersonaConfig, ProviderConfig, load_config, new_persona_id, save_config
+from llm import LLMClient, LLMPool, strip_think, text_part
+from runner import AsyncJob, BotRunner, FutureBridge
+from memory_export import ImportError_, export_memories, load_json
+from store import BACKENDS, Store, build_url, explain_db_error, normalize_url, parse_url, safe_url
+
+log = logging.getLogger("fishtank.gui")
+
+
+# ---------------------------------------------------------------- helpers ----
+class QtLogHandler(logging.Handler, QObject):
+    record = Signal(str)
+
+    def __init__(self):
+        logging.Handler.__init__(self)
+        QObject.__init__(self)
+        self.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s", "%H:%M:%S"))
+
+    def emit(self, record: logging.LogRecord) -> None:  # noqa: D401 - logging API
+        try:
+            self.record.emit(self.format(record))
+        except RuntimeError:
+            pass  # window already destroyed
+
+
+def ids_to_text(ids: list[int]) -> str:
+    return ", ".join(str(i) for i in ids)
+
+
+def text_to_ids(text: str) -> list[int]:
+    out = []
+    for tok in text.replace("\n", ",").replace(" ", ",").split(","):
+        tok = tok.strip()
+        if tok.isdigit():
+            out.append(int(tok))
+    return out
+
+
+def spin(lo: int, hi: int, step: int = 1, suffix: str = "") -> QSpinBox:
+    w = QSpinBox()
+    w.setRange(lo, hi)
+    w.setSingleStep(step)
+    if suffix:
+        w.setSuffix(suffix)
+    return w
+
+
+def dspin(lo: float, hi: float, step: float, decimals: int = 2, suffix: str = "") -> QDoubleSpinBox:
+    w = QDoubleSpinBox()
+    w.setRange(lo, hi)
+    w.setSingleStep(step)
+    w.setDecimals(decimals)
+    if suffix:
+        w.setSuffix(suffix)
+    return w
+
+
+def secret_field() -> tuple[QWidget, QLineEdit]:
+    box = QWidget()
+    lay = QHBoxLayout(box)
+    lay.setContentsMargins(0, 0, 0, 0)
+    edit = QLineEdit()
+    edit.setEchoMode(QLineEdit.Password)
+    show = QCheckBox("顯示")
+    show.toggled.connect(lambda on: edit.setEchoMode(QLineEdit.Normal if on else QLineEdit.Password))
+    lay.addWidget(edit, 1)
+    lay.addWidget(show)
+    box.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+    return box, edit
+
+
+def mono(widget: QPlainTextEdit) -> QPlainTextEdit:
+    f = QFont("Consolas")
+    f.setStyleHint(QFont.Monospace)
+    widget.setFont(f)
+    return widget
+
+
+def hint(text: str) -> QLabel:
+    lbl = QLabel(text)
+    lbl.setWordWrap(True)
+    lbl.setStyleSheet("color: gray;")
+    return lbl
+
+
+# ------------------------------------------------------------ main window ----
+class MainWindow(QMainWindow):
+    def __init__(self, config_path: Path, first_run: bool = False):
+        super().__init__()
+        self.config_path = config_path
+        self.first_run = first_run
+        self.cfg = load_config(config_path)
+        self.runner = BotRunner()
+        self.runner.status_changed.connect(self._on_status)
+
+        self._providers: list[ProviderConfig] = []
+        self._prov_idx = -1
+        self._personas: list[PersonaConfig] = []
+        self._pers_idx = -1
+        self._loading = False
+        self._status: dict[str, str] = {}   # persona id -> last status
+
+        self.setWindowTitle(f"Discord AI 魚缸 — {config_path.resolve()}")
+        self.resize(1100, 780)
+
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._build_run_tab(), "執行")
+        self.tabs.addTab(self._build_discord_tab(), "Discord")
+        self.tabs.addTab(self._build_provider_tab(), "AI 服務")
+        self.tabs.addTab(self._build_routing_tab(), "模型分配 / 語音")
+        self.tabs.addTab(self._build_persona_tab(), "角色")
+        self.tabs.addTab(self._build_behavior_tab(), "行為 / 插話")
+        self.tabs.addTab(self._build_memory_tab(), "記憶")
+        self.tabs.addTab(self._build_user_memory_tab(), "使用者記憶")
+        self.tabs.addTab(self._build_web_tab(), "網路搜尋")
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+
+        save_btn = QPushButton("💾 儲存設定")
+        save_btn.clicked.connect(self.save)
+        reload_btn = QPushButton("從檔案重新載入")
+        reload_btn.clicked.connect(self.reload)
+        bottom = QHBoxLayout()
+        bottom.addWidget(QLabel(f"設定檔：{config_path.resolve()}"), 1)
+        bottom.addWidget(reload_btn)
+        bottom.addWidget(save_btn)
+
+        central = QWidget()
+        lay = QVBoxLayout(central)
+        lay.addWidget(self.tabs, 1)
+        lay.addLayout(bottom)
+        self.setCentralWidget(central)
+
+        save_act = QAction(self)
+        save_act.setShortcut(QKeySequence.Save)
+        save_act.triggered.connect(self.save)
+        self.addAction(save_act)
+
+        self.load_into_form(self.cfg)
+        self._refresh_run_table()
+
+    # ======================================================== run tab ====
+    def _build_run_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        top = QHBoxLayout()
+        title = QLabel("角色（每個角色是一個 Discord bot）")
+        title.setStyleSheet("font-size: 16px; font-weight: bold;")
+        start_all = QPushButton("▶ 啟動所有已啟用的角色")
+        stop_all = QPushButton("■ 全部停止")
+        start_all.clicked.connect(self.start_enabled)
+        stop_all.clicked.connect(lambda: self.runner.stop_all())
+        top.addWidget(title, 1)
+        top.addWidget(start_all)
+        top.addWidget(stop_all)
+        lay.addLayout(top)
+
+        self.run_table = QTableWidget(0, 4)
+        self.run_table.setHorizontalHeaderLabels(["角色", "啟用", "狀態", ""])
+        hh = self.run_table.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(2, QHeaderView.Stretch)
+        hh.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self.run_table.verticalHeader().setVisible(False)
+        self.run_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.run_table.setSelectionMode(QAbstractItemView.NoSelection)
+        self.run_table.setMaximumHeight(240)
+        lay.addWidget(self.run_table)
+        lay.addWidget(hint("啟動前會先儲存設定。執行中按「儲存設定」會即時套用；改了某個角色的 token 要重新啟動該角色，"
+                           "改了資料庫 URL 要全部停止再啟動。所有角色共用對使用者的記憶，沒被點名的角色也會旁聽。"))
+        row = QHBoxLayout()
+        row.addWidget(QLabel("紀錄"), 1)
+        clear_btn = QPushButton("清除紀錄")
+        row.addWidget(clear_btn)
+        lay.addLayout(row)
+        self.log_view = mono(QPlainTextEdit())
+        self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(5000)
+        clear_btn.clicked.connect(self.log_view.clear)
+        lay.addWidget(self.log_view, 1)
+        return w
+
+    @staticmethod
+    def _status_text(status: str) -> str:
+        return {"starting": "🟡 連線中…", "running": "🟢 執行中", "stopped": "⚪ 已停止"}.get(
+            status, "🔴 " + status.removeprefix("error: "))
+
+    def _refresh_run_table(self) -> None:
+        personas = self.cfg.personas
+        self.run_table.setRowCount(len(personas))
+        for i, p in enumerate(personas):
+            status = self._status.get(p.id, "stopped")
+            if status == "stopped" and not p.discord_token.strip():
+                text = "⚠ 還沒填 Discord token"
+            else:
+                text = self._status_text(status)
+            for col, val in enumerate((p.name, "✔" if p.enabled else "", text)):
+                self.run_table.setItem(i, col, QTableWidgetItem(val))
+            active = status in ("starting", "running")
+            btn = QPushButton("停止" if active else "啟動")
+            btn.clicked.connect(partial(self._toggle_bot, p.id, active))
+            self.run_table.setCellWidget(i, 3, btn)
+
+    def _on_status(self, persona_id: str, status: str) -> None:
+        self._status[persona_id] = status
+        self._refresh_run_table()
+        if status.startswith("error"):
+            p = self.cfg.persona_by_id(persona_id)
+            self.statusBar().showMessage(f"{p.name if p else persona_id}：{status.removeprefix('error: ')}", 10000)
+
+    def append_log(self, line: str) -> None:
+        self.log_view.appendPlainText(line)
+
+    def _toggle_bot(self, persona_id: str, active: bool) -> None:
+        if active:
+            self.runner.stop(persona_id)
+        elif self.save(quiet=True):
+            self._start([persona_id])
+
+    def start_enabled(self) -> None:
+        if not self.save(quiet=True):
+            return
+        ids = [p.id for p in self.cfg.personas if p.enabled and p.discord_token.strip()]
+        if not ids:
+            QMessageBox.warning(self, "沒有可啟動的角色",
+                                "請在「角色」頁勾選「啟用」並填入該角色的 Discord bot token。")
+            self.tabs.setCurrentIndex(4)
+            return
+        self._start(ids)
+
+    def _start(self, ids: list[str]) -> None:
+        if self.runner.is_running and self.runner.db_url and self.runner.db_url != self.cfg.memory.db_url:
+            QMessageBox.warning(self, "資料庫已變更", "資料庫 URL 改過了，請先「全部停止」再啟動。")
+            return
+        self.runner.start(self.cfg, ids)
+
+    # ==================================================== discord tab ====
+    def _build_discord_tab(self) -> QWidget:
+        w = QWidget()
+        form = QFormLayout(w)
+        form.addRow(hint("每個角色的 Discord bot token 在「角色」頁設定。這裡是所有角色共用的設定。"))
+        self.d_allowed = QLineEdit()
+        self.d_allowed.setPlaceholderText("留空 = 所有看得到的頻道；用逗號分隔頻道 ID")
+        form.addRow("允許的頻道 ID", self.d_allowed)
+        self.d_ignored = QLineEdit()
+        self.d_ignored.setPlaceholderText("用逗號分隔頻道 ID")
+        form.addRow("忽略的頻道 ID", self.d_ignored)
+        self.d_dm = QCheckBox("回應私訊 (DM)")
+        self.d_ignore_bots = QCheckBox("不回應其他 bot（不包含這個程式自己的角色）")
+        self.d_mention_reply = QCheckBox("回覆時標記（ping）對方")
+        self.d_char_chat = QCheckBox("角色之間被點名 / 回覆時可以互相對話")
+        for c in (self.d_dm, self.d_ignore_bots, self.d_mention_reply, self.d_char_chat):
+            form.addRow("", c)
+        self.d_chain = spin(1, 50)
+        form.addRow("角色連續對話上限（則）", self.d_chain)
+        form.addRow(hint("頻道最後連續幾則都是 bot 發言時，角色就不再回應其他角色，避免兩個 bot 無限對聊。"))
+        form.addRow(hint(
+            "Bot 必須在 Discord Developer Portal → Bot 頁面開啟「MESSAGE CONTENT INTENT」。\n"
+            "邀請連結權限至少需要：View Channels、Send Messages、Read Message History、Send Messages in Threads。\n"
+            "頻道 ID：Discord 設定 → 進階 → 開發者模式，然後對頻道按右鍵「複製頻道 ID」。"))
+        return w
+
+    # =================================================== provider tab ====
+    def _build_provider_tab(self) -> QWidget:
+        w = QWidget()
+        outer = QHBoxLayout(w)
+        left = QVBoxLayout()
+        self.p_list = QListWidget()
+        self.p_list.currentRowChanged.connect(self._on_provider_row)
+        left.addWidget(self.p_list, 1)
+        row = QHBoxLayout()
+        for label, fn in (("新增", self._add_provider), ("複製", self._dup_provider), ("刪除", self._del_provider)):
+            b = QPushButton(label)
+            b.clicked.connect(fn)
+            row.addWidget(b)
+        left.addLayout(row)
+        outer.addLayout(left, 1)
+
+        right = QWidget()
+        form = QFormLayout(right)
+        self.p_name = QLineEdit()
+        self.p_name.textEdited.connect(self._on_provider_name_edited)
+        form.addRow("名稱", self.p_name)
+        self.p_type = QComboBox()
+        self.p_type.addItem("OpenAI 相容 (/v1/chat/completions)", "openai")
+        self.p_type.addItem("Anthropic 相容 (/v1/messages)", "anthropic")
+        form.addRow("API 類型", self.p_type)
+        self.p_url = QLineEdit()
+        self.p_url.setPlaceholderText("留空 = 官方網址；本機伺服器例如 http://127.0.0.1:8080/v1")
+        form.addRow("伺服器位置 (base URL)", self.p_url)
+        box, self.p_key = secret_field()
+        form.addRow("API Key", box)
+        mrow = QHBoxLayout()
+        self.p_model = QComboBox()
+        self.p_model.setEditable(True)
+        fetch = QPushButton("抓取模型清單")
+        fetch.clicked.connect(self._fetch_models)
+        mrow.addWidget(self.p_model, 1)
+        mrow.addWidget(fetch)
+        form.addRow("模型", mrow)
+        self.p_temp = dspin(-0.05, 2.0, 0.05)
+        self.p_temp.setSpecialValueText("不傳送")
+        form.addRow("Temperature", self.p_temp)
+        self.p_max_tokens = spin(16, 200000, 128)
+        form.addRow("最大輸出 tokens", self.p_max_tokens)
+        self.p_max_param = QComboBox()
+        self.p_max_param.addItems(["max_tokens", "max_completion_tokens"])
+        form.addRow("max tokens 參數名 (OpenAI)", self.p_max_param)
+        self.p_reason = QComboBox()
+        self.p_reason.setEditable(True)
+        self.p_reason.addItems(["", "none", "minimal", "low", "medium", "high", "xhigh", "max"])
+        self.p_reason.lineEdit().setPlaceholderText("留空 = 不傳送，用伺服器預設")
+        self.p_reason.setToolTip("OpenAI 類型送 reasoning_effort；Anthropic 類型送 adaptive thinking＋effort"
+                                 "（none = 不思考，minimal 當成 low）。\n本機伺服器多半在啟動時就決定好，留空即可。")
+        form.addRow("思考強度", self.p_reason)
+        self.p_timeout = dspin(5, 3600, 5, 0, " 秒")
+        form.addRow("逾時", self.p_timeout)
+        self.p_vision = QCheckBox("這個模型能看圖片")
+        form.addRow("", self.p_vision)
+        self.p_max_img = spin(0, 64, 1, " 張")
+        self.p_max_img.setSpecialValueText("不限")
+        self.p_max_img.setToolTip("伺服器一次請求最多收幾張圖（例如本機伺服器的 --vision-max-images）。\n"
+                                  "影片截圖超過時會拼成一張；不知道就留「不限」，伺服器拒收時會自動照它說的上限重送。")
+        form.addRow("每次最多幾張圖", self.p_max_img)
+        self.p_video = QCheckBox("這個模型能直接看整段影片（只有 OpenAI 類型；不勾 = 改送幾張影片截圖）")
+        self.p_video.setToolTip("Gemini、Qwen-VL（vLLM）等支援 video_url 的伺服器才勾。\n"
+                                "大部分本機伺服器和 Anthropic 不收影片，不勾就好：影片會截幾張畫面當圖片送。")
+        form.addRow("", self.p_video)
+        self.p_tools = QCheckBox("支援工具呼叫 / function calling（上網搜尋需要）")
+        form.addRow("", self.p_tools)
+        self.p_headers = mono(QPlainTextEdit())
+        self.p_headers.setPlaceholderText("YAML，例如：\nX-Custom: value")
+        self.p_headers.setMaximumHeight(70)
+        form.addRow("額外 HTTP headers", self.p_headers)
+        self.p_body = mono(QPlainTextEdit())
+        self.p_body.setPlaceholderText("YAML，會合併進每個請求的 JSON，例如：\ntop_p: 0.9")
+        self.p_body.setMaximumHeight(70)
+        form.addRow("額外請求參數", self.p_body)
+        test = QPushButton("測試連線（送一句話）")
+        test.clicked.connect(self._test_provider)
+        form.addRow("", test)
+        form.addRow(hint("推理模型的思考內容也會吃掉輸出 tokens；如果回覆常常是空的，把「最大輸出 tokens」調大，"
+                         "或把思考強度設成 low / none。\n"
+                         "模型和思考強度主要是雲端服務才需要挑；本機伺服器通常啟動時就固定好了，模型留空、思考強度留空即可。"))
+        outer.addWidget(right, 3)
+        self.p_form = right
+        return w
+
+    def _provider_from_form(self) -> ProviderConfig:
+        def parse_yaml(edit: QPlainTextEdit, what: str) -> dict:
+            txt = edit.toPlainText().strip()
+            if not txt:
+                return {}
+            data = yaml.safe_load(txt)
+            if not isinstance(data, dict):
+                raise ValueError(f"{what} 必須是 YAML 的 key: value 格式")
+            return data
+
+        return ProviderConfig(
+            name=self.p_name.text().strip() or "unnamed",
+            type=self.p_type.currentData(),
+            base_url=self.p_url.text().strip(),
+            api_key=self.p_key.text().strip(),
+            model=self.p_model.currentText().strip(),
+            temperature=None if self.p_temp.value() < 0 else round(self.p_temp.value(), 2),
+            max_tokens=self.p_max_tokens.value(),
+            max_tokens_param=self.p_max_param.currentText(),
+            reasoning_effort=self.p_reason.currentText().strip(),
+            timeout=self.p_timeout.value(),
+            supports_vision=self.p_vision.isChecked(),
+            supports_video=self.p_video.isChecked(),
+            max_images_per_request=self.p_max_img.value(),
+            supports_tools=self.p_tools.isChecked(),
+            extra_headers={str(k): str(v) for k, v in parse_yaml(self.p_headers, "額外 headers").items()},
+            extra_body=parse_yaml(self.p_body, "額外請求參數"),
+        )
+
+    def _provider_to_form(self, p: ProviderConfig | None) -> None:
+        self.p_form.setEnabled(p is not None)
+        p = p or ProviderConfig(name="")
+        self.p_name.setText(p.name)
+        self.p_type.setCurrentIndex(max(0, self.p_type.findData(p.type)))
+        self.p_url.setText(p.base_url)
+        self.p_key.setText(p.api_key)
+        self.p_model.clear()
+        self.p_model.setEditText(p.model)
+        self.p_temp.setValue(-0.05 if p.temperature is None else p.temperature)
+        self.p_max_tokens.setValue(p.max_tokens)
+        self.p_max_param.setCurrentText(p.max_tokens_param)
+        self.p_reason.setEditText(p.reasoning_effort)
+        self.p_timeout.setValue(p.timeout)
+        self.p_vision.setChecked(p.supports_vision)
+        self.p_video.setChecked(p.supports_video)
+        self.p_max_img.setValue(p.max_images_per_request)
+        self.p_tools.setChecked(p.supports_tools)
+        self.p_headers.setPlainText(yaml.safe_dump(p.extra_headers, allow_unicode=True) if p.extra_headers else "")
+        self.p_body.setPlainText(yaml.safe_dump(p.extra_body, allow_unicode=True) if p.extra_body else "")
+
+    def _commit_provider(self) -> None:
+        if 0 <= self._prov_idx < len(self._providers):
+            self._providers[self._prov_idx] = self._provider_from_form()
+
+    def _on_provider_row(self, row: int) -> None:
+        if self._loading:
+            return
+        try:
+            self._commit_provider()
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "格式錯誤", str(e))
+        self._prov_idx = row
+        self._provider_to_form(self._providers[row] if 0 <= row < len(self._providers) else None)
+
+    def _on_provider_name_edited(self, text: str) -> None:
+        item = self.p_list.currentItem()
+        if item:
+            item.setText(text)
+        if 0 <= self._prov_idx < len(self._providers):
+            old = self._providers[self._prov_idx].name
+            self._providers[self._prov_idx] = self._providers[self._prov_idx].model_copy(update={"name": text})
+            self._refresh_routing(rename=(old, text))
+
+    def _add_provider(self, p: ProviderConfig | None = None) -> None:
+        self._commit_provider()
+        names = {x.name for x in self._providers}
+        p = p or ProviderConfig(name="new")
+        base, i = p.name, 2
+        while p.name in names:
+            p = p.model_copy(update={"name": f"{base}-{i}"})
+            i += 1
+        self._providers.append(p)
+        self.p_list.addItem(p.name)
+        self.p_list.setCurrentRow(len(self._providers) - 1)
+        self._refresh_routing()
+
+    def _dup_provider(self) -> None:
+        if 0 <= self._prov_idx < len(self._providers):
+            self._commit_provider()
+            self._add_provider(self._providers[self._prov_idx].model_copy(deep=True))
+
+    def _del_provider(self) -> None:
+        row = self._prov_idx
+        if not (0 <= row < len(self._providers)):
+            return
+        if QMessageBox.question(self, "刪除", f"刪除 AI 服務「{self._providers[row].name}」？") != QMessageBox.Yes:
+            return
+        self._loading = True
+        del self._providers[row]
+        self.p_list.takeItem(row)
+        self._loading = False
+        self._prov_idx = -1
+        self.p_list.setCurrentRow(min(row, len(self._providers) - 1))
+        self._on_provider_row(self.p_list.currentRow())
+        self._refresh_routing()
+
+    def _test_provider(self) -> None:
+        try:
+            p = self._provider_from_form()
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "格式錯誤", str(e))
+            return
+
+        async def job():
+            client = LLMClient(p)
+            try:
+                started = datetime.now()
+                out = await client.complete("你是一個測試助手。", [
+                    {"role": "user", "content": [text_part("用一句繁體中文跟我打招呼。")]}])
+                return strip_think(out), (datetime.now() - started).total_seconds()
+            finally:
+                await client.close()
+
+        def done(result, error):
+            if error:
+                QMessageBox.critical(self, "連線失敗", f"{type(error).__name__}: {error}")
+            elif not result[0]:
+                QMessageBox.warning(self, "回覆是空的",
+                                    "連得上，但模型沒有輸出文字（可能 tokens 都用在思考上了），試著調大最大輸出 tokens。")
+            else:
+                QMessageBox.information(self, "連線成功", f"{result[0]}\n\n（{result[1]:.1f} 秒）")
+
+        AsyncJob(job, done)
+
+    def _fetch_models(self) -> None:
+        try:
+            p = self._provider_from_form()
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "格式錯誤", str(e))
+            return
+
+        async def job():
+            client = LLMClient(p)
+            try:
+                page = await client._client.models.list()
+                return [m.id async for m in page]
+            finally:
+                await client.close()
+
+        def done(result, error):
+            if error:
+                QMessageBox.critical(self, "抓取失敗", f"{type(error).__name__}: {error}")
+                return
+            current = self.p_model.currentText()
+            self.p_model.clear()
+            self.p_model.addItems(result)
+            self.p_model.setEditText(current if current in result or not result else result[0])
+            self.p_model.showPopup()
+
+        AsyncJob(job, done)
+
+    # ==================================================== routing tab ====
+    def _build_routing_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        g = QGroupBox("各功能使用哪個 AI 服務")
+        form = QFormLayout(g)
+        self.r_chat = QComboBox()
+        self.r_vision = QComboBox()
+        self.r_memory = QComboBox()
+        self.r_interject = QComboBox()
+        form.addRow("對話（角色沒指定模型時）", self.r_chat)
+        form.addRow("看圖（對話模型不支援圖片時用來描述圖片）", self.r_vision)
+        form.addRow("整理使用者記憶", self.r_memory)
+        form.addRow("插話", self.r_interject)
+        lay.addWidget(g)
+
+        t = QGroupBox("語音辨識（Discord 語音訊息 / 音訊附件）")
+        tf = QFormLayout(t)
+        self.t_mode = QComboBox()
+        self.t_mode.addItem("停用", "disabled")
+        self.t_mode.addItem("OpenAI 相容 API (/v1/audio/transcriptions)", "openai")
+        self.t_mode.addItem("本機 faster-whisper（需 pip install faster-whisper）", "local")
+        tf.addRow("模式", self.t_mode)
+        self.t_url = QLineEdit()
+        tf.addRow("伺服器位置", self.t_url)
+        box, self.t_key = secret_field()
+        tf.addRow("API Key", box)
+        self.t_model = QLineEdit()
+        tf.addRow("模型", self.t_model)
+        self.t_lang = QLineEdit()
+        self.t_lang.setPlaceholderText("留空自動偵測，例如 zh")
+        tf.addRow("語言", self.t_lang)
+        self.t_local_model = QLineEdit()
+        tf.addRow("本機模型大小", self.t_local_model)
+        self.t_local_device = QComboBox()
+        self.t_local_device.addItems(["auto", "cpu", "cuda"])
+        tf.addRow("本機裝置", self.t_local_device)
+        self.t_all = QCheckBox("也辨識沒有對 bot 說的語音訊息（插話時能「聽到」，但比較耗資源）")
+        tf.addRow("", self.t_all)
+        lay.addWidget(t)
+        lay.addStretch(1)
+        return w
+
+    def _refresh_routing(self, rename: tuple[str, str] | None = None) -> None:
+        names = [p.name for p in self._providers]
+        for combo, allow_empty in ((self.r_chat, False), (self.r_vision, True),
+                                   (self.r_memory, True), (self.r_interject, True)):
+            cur = combo.currentData()
+            if rename and cur == rename[0]:
+                cur = rename[1]
+            combo.blockSignals(True)
+            combo.clear()
+            if allow_empty:
+                combo.addItem("（同對話）", "")
+            for n in names:
+                combo.addItem(n, n)
+            idx = combo.findData(cur)
+            combo.setCurrentIndex(idx if idx >= 0 else 0)
+            combo.blockSignals(False)
+        if hasattr(self, "a_provider"):
+            cur = self.a_provider.currentData()
+            if rename and cur == rename[0]:
+                cur = rename[1]
+            self.a_provider.blockSignals(True)
+            self.a_provider.clear()
+            self.a_provider.addItem("（用「模型分配」頁的對話模型）", "")
+            for n in names:
+                self.a_provider.addItem(n, n)
+            idx = self.a_provider.findData(cur)
+            self.a_provider.setCurrentIndex(idx if idx >= 0 else 0)
+            self.a_provider.blockSignals(False)
+
+    def _set_combo_data(self, combo: QComboBox, value) -> None:
+        idx = combo.findData(value)
+        combo.setCurrentIndex(idx if idx >= 0 else 0)
+
+    # ==================================================== persona tab ====
+    def _build_persona_tab(self) -> QWidget:
+        w = QWidget()
+        outer = QHBoxLayout(w)
+        left = QVBoxLayout()
+        self.a_list = QListWidget()
+        self.a_list.currentRowChanged.connect(self._on_persona_row)
+        left.addWidget(self.a_list, 1)
+        row = QHBoxLayout()
+        for label, fn in (("新增", self._add_persona), ("複製", self._dup_persona), ("刪除", self._del_persona)):
+            b = QPushButton(label)
+            b.clicked.connect(fn)
+            row.addWidget(b)
+        left.addLayout(row)
+        outer.addLayout(left, 1)
+
+        right = QWidget()
+        form = QFormLayout(right)
+        self.a_name = QLineEdit()
+        self.a_name.textEdited.connect(self._on_persona_name_edited)
+        form.addRow("角色名稱", self.a_name)
+        self.a_enabled = QCheckBox("啟用（「啟動所有已啟用的角色」與 --headless 會啟動它）")
+        form.addRow("", self.a_enabled)
+        box, self.a_token = secret_field()
+        form.addRow("Discord bot token", box)
+        self.a_provider = QComboBox()
+        form.addRow("對話模型", self.a_provider)
+        self.a_channels = QLineEdit()
+        self.a_channels.setPlaceholderText("留空 = 用「Discord」頁的頻道設定；用逗號分隔頻道 ID")
+        form.addRow("負責的頻道 ID", self.a_channels)
+        self.a_triggers = QLineEdit()
+        self.a_triggers.setPlaceholderText("訊息中出現這些詞也算在跟角色說話，用逗號分隔，例如角色的暱稱")
+        form.addRow("呼叫關鍵字", self.a_triggers)
+        self.a_locked = QCheckBox("鎖定角色：不學其他角色或使用者的語氣、口頭禪，不照抄別人的話")
+        form.addRow("", self.a_locked)
+        self.a_catch = QLineEdit()
+        self.a_catch.setPlaceholderText("這個角色專屬的口頭禪 / 招牌用語，用逗號分隔；其他角色會被禁止使用")
+        form.addRow("口頭禪", self.a_catch)
+        self.a_forbid = QLineEdit()
+        self.a_forbid.setPlaceholderText("這個角色絕對不能說的詞，用逗號分隔")
+        form.addRow("禁止用語", self.a_forbid)
+        self.a_error = QLineEdit()
+        self.a_error.setPlaceholderText("留空 = 用「行為 / 插話」頁的共用句子（{name} 會換成角色名字）")
+        form.addRow("出錯時說的話", self.a_error)
+        self.a_prompt = QPlainTextEdit()
+        form.addRow("角色描述\n（system prompt）", self.a_prompt)
+        form.addRow(hint("鎖定時，回覆送出前會檢查：用了別人的口頭禪、禁止用語，或照抄別人最近說的話（連續 12 字以上），"
+                         "就請模型重寫一次；重寫後還有別人的口頭禪就直接拿掉。"))
+        form.addRow(hint("寫下角色的外型、個性、口頭禪、說話方式、世界觀、禁忌等。程式會自動在後面附上聊天環境、"
+                         "其他角色、對使用者的記憶與當下任務，不用自己寫。\n"
+                         "每個角色要用不同的 Discord bot（Developer Portal 各建一個 Application），頭像與名字在那裡設定。"))
+        outer.addWidget(right, 3)
+        self.a_form = right
+        return w
+
+    def _persona_from_form(self) -> PersonaConfig:
+        pid = self._personas[self._pers_idx].id if 0 <= self._pers_idx < len(self._personas) else new_persona_id()
+        return PersonaConfig(
+            id=pid,
+            name=self.a_name.text().strip() or "未命名",
+            enabled=self.a_enabled.isChecked(),
+            discord_token=self.a_token.text().strip(),
+            chat_provider=self.a_provider.currentData() or "",
+            allowed_channels=text_to_ids(self.a_channels.text()),
+            system_prompt=self.a_prompt.toPlainText(),
+            trigger_words=[t.strip() for t in self.a_triggers.text().replace("，", ",").split(",") if t.strip()],
+            locked=self.a_locked.isChecked(),
+            error_reply=self.a_error.text().strip(),
+            catchphrases=[t.strip() for t in self.a_catch.text().replace("，", ",").replace("、", ",").split(",") if t.strip()],
+            forbidden_words=[t.strip() for t in self.a_forbid.text().replace("，", ",").replace("、", ",").split(",") if t.strip()])
+
+    def _persona_to_form(self, p: PersonaConfig | None) -> None:
+        self.a_form.setEnabled(p is not None)
+        p = p or PersonaConfig(name="", system_prompt="")
+        self.a_name.setText(p.name)
+        self.a_enabled.setChecked(p.enabled)
+        self.a_token.setText(p.discord_token)
+        self._set_combo_data(self.a_provider, p.chat_provider)
+        self.a_channels.setText(ids_to_text(p.allowed_channels))
+        self.a_prompt.setPlainText(p.system_prompt)
+        self.a_triggers.setText(", ".join(p.trigger_words))
+        self.a_locked.setChecked(p.locked)
+        self.a_error.setText(p.error_reply)
+        self.a_catch.setText(", ".join(p.catchphrases))
+        self.a_forbid.setText(", ".join(p.forbidden_words))
+
+    def _commit_persona(self) -> None:
+        if 0 <= self._pers_idx < len(self._personas):
+            self._personas[self._pers_idx] = self._persona_from_form()
+
+    def _on_persona_row(self, row: int) -> None:
+        if self._loading:
+            return
+        self._commit_persona()
+        self._pers_idx = row
+        self._persona_to_form(self._personas[row] if 0 <= row < len(self._personas) else None)
+
+    def _on_persona_name_edited(self, text: str) -> None:
+        item = self.a_list.currentItem()
+        if item:
+            item.setText(text)
+        if 0 <= self._pers_idx < len(self._personas):
+            self._personas[self._pers_idx] = self._personas[self._pers_idx].model_copy(update={"name": text})
+
+    def _add_persona(self, p: PersonaConfig | None = None) -> None:
+        self._commit_persona()
+        p = p or PersonaConfig()   # blank character with the fill-in template
+        names = {x.name for x in self._personas}
+        base, i = p.name, 2
+        while p.name in names:
+            p = p.model_copy(update={"name": f"{base} {i}"})
+            i += 1
+        self._personas.append(p)
+        self.a_list.addItem(p.name)
+        self.a_list.setCurrentRow(len(self._personas) - 1)
+
+    def _dup_persona(self) -> None:
+        if 0 <= self._pers_idx < len(self._personas):
+            self._commit_persona()
+            # a copy is a new character: new id, and it needs its own bot token
+            self._add_persona(self._personas[self._pers_idx].model_copy(
+                deep=True, update={"id": new_persona_id(), "discord_token": ""}))
+
+    def _del_persona(self) -> None:
+        row = self._pers_idx
+        if not (0 <= row < len(self._personas)) or len(self._personas) <= 1:
+            return
+        if QMessageBox.question(self, "刪除", f"刪除角色「{self._personas[row].name}」？") != QMessageBox.Yes:
+            return
+        self._loading = True
+        del self._personas[row]
+        self.a_list.takeItem(row)
+        self._loading = False
+        self._pers_idx = -1
+        self.a_list.setCurrentRow(min(row, len(self._personas) - 1))
+        self._on_persona_row(self.a_list.currentRow())
+
+    # =================================================== behavior tab ====
+    def _build_behavior_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QHBoxLayout(w)
+
+        g = QGroupBox("回覆")
+        f = QFormLayout(g)
+        self.b_history = spin(0, 200)
+        f.addRow("參考最近幾則訊息", self.b_history)
+        self.b_max_chars = spin(50, 20000, 100, " 字")
+        f.addRow("回覆長度上限", self.b_max_chars)
+        self.b_typing = QCheckBox("回覆前顯示「正在輸入…」")
+        f.addRow("", self.b_typing)
+        self.b_think = QCheckBox("移除 <think>…</think> 思考內容")
+        f.addRow("", self.b_think)
+        self.b_max_images = spin(0, 10)
+        f.addRow("每則最多讀幾張圖", self.b_max_images)
+        self.b_img_side = spin(256, 4096, 64, " px")
+        f.addRow("圖片縮放長邊", self.b_img_side)
+        self.b_video_frames = spin(0, 16, 1, " 張")
+        self.b_video_frames.setSpecialValueText("不看影片")
+        self.b_video_frames.setToolTip("只能看圖的模型會收到平均分布的幾張截圖；能直接看影片的模型收到整段影片。")
+        f.addRow("影片截圖張數", self.b_video_frames)
+        self.b_video_mb = spin(1, 500, 5, " MB")
+        f.addRow("影片大小上限", self.b_video_mb)
+        self.b_error = QLineEdit()
+        self.b_error.setPlaceholderText("留空 = 出錯時不說話；{name} 會換成角色名字；角色頁可以替每個角色另外設定")
+        f.addRow("出錯時的回覆", self.b_error)
+        self.b_extra = QPlainTextEdit()
+        self.b_extra.setPlaceholderText("附加在每次 system prompt 最後的額外規則（所有角色共用）")
+        f.addRow("額外指示", self.b_extra)
+        lay.addWidget(g, 1)
+
+        g2 = QGroupBox("沒人找它時的插話")
+        f2 = QFormLayout(g2)
+        self.i_enabled = QCheckBox("啟用插話")
+        f2.addRow("", self.i_enabled)
+        self.i_prob = dspin(0, 1, 0.01, 2)
+        f2.addRow("每則訊息插話機率", self.i_prob)
+        self.i_idle = spin(0, 86400, 30, " 秒")
+        f2.addRow("多久沒人跟它聊才插話", self.i_idle)
+        self.i_cooldown = spin(0, 86400, 60, " 秒")
+        f2.addRow("同頻道插話冷卻", self.i_cooldown)
+        self.i_min_msgs = spin(0, 500)
+        f2.addRow("距上次發言至少幾則新訊息", self.i_min_msgs)
+        self.i_mention = QCheckBox("插話時標記（ping）使用者")
+        f2.addRow("", self.i_mention)
+        self.i_skip = QCheckBox("讓模型自己判斷沒梗時不插話 ([SKIP])")
+        f2.addRow("", self.i_skip)
+        f2.addRow(hint("被 @、被回覆、私訊時一定會回覆；只提到呼叫關鍵字時，由關鍵字最先出現的那個角色回覆"
+                       "（只看真人的訊息，角色之間要 @ 或回覆才會對話）。\n"
+                       "插話只會在「多久沒人跟它聊」的時間過後、冷卻結束、而且頻道累積足夠新訊息時，依機率觸發。"))
+        lay.addWidget(g2, 1)
+        return w
+
+    # ======================================================== web tab ====
+    def _build_web_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        g = QGroupBox("上網能力")
+        f = QFormLayout(g)
+        self.w_enabled = QCheckBox("啟用上網（讀網頁、讀使用者貼的連結）")
+        f.addRow("", self.w_enabled)
+        self.w_search = QCheckBox("允許上網搜尋")
+        f.addRow("", self.w_search)
+        self.w_searx = QLineEdit()
+        self.w_searx.setPlaceholderText("留空 = 不用；例如 http://127.0.0.1:8888（需在 SearXNG settings.yml 開啟 json 格式）")
+        f.addRow("① SearXNG 網址", self.w_searx)
+        box, self.w_brave = secret_field()
+        self.w_brave.setPlaceholderText("留空 = 不用")
+        f.addRow("② Brave Search API key", box)
+        f.addRow(hint("搜尋時依序嘗試 ① → ②，沒設定或失敗就換下一個；兩個都沒設定時，角色不會有搜尋功能，只能讀網頁。"))
+        self.w_max_results = spin(1, 20)
+        f.addRow("每次搜尋取幾筆結果", self.w_max_results)
+        self.w_rounds = spin(1, 10)
+        f.addRow("每次回覆最多搜尋 / 讀網頁幾次", self.w_rounds)
+        self.w_interject = QCheckBox("插話時也可以上網")
+        f.addRow("", self.w_interject)
+        lay.addWidget(g)
+
+        g2 = QGroupBox("使用者貼的連結")
+        f2 = QFormLayout(g2)
+        self.w_links = QCheckBox("自動讀取訊息裡的連結，把內容交給角色")
+        f2.addRow("", self.w_links)
+        self.w_max_links = spin(0, 10)
+        f2.addRow("每則訊息最多讀幾個連結", self.w_max_links)
+        self.w_page_chars = spin(500, 50000, 500, " 字")
+        f2.addRow("每個網頁最多取多少字", self.w_page_chars)
+        self.w_timeout = dspin(3, 120, 1, 0, " 秒")
+        f2.addRow("逾時", self.w_timeout)
+        self.w_private = QCheckBox("允許讀取本機 / 內網網址（不建議，Discord 上的人可藉此讀到你電腦上的服務）")
+        f2.addRow("", self.w_private)
+        lay.addWidget(g2)
+
+        g3 = QGroupBox("無頭瀏覽器（Playwright，讀需要 JavaScript 的網頁）")
+        f3 = QFormLayout(g3)
+        self.w_browser_mode = QComboBox()
+        self.w_browser_mode.addItem("一般讀取失敗或內容太少時才用（建議）", "fallback")
+        self.w_browser_mode.addItem("一律用瀏覽器讀", "always")
+        self.w_browser_mode.addItem("不用瀏覽器", "off")
+        f3.addRow("使用時機", self.w_browser_mode)
+        self.w_browser_channel = QComboBox()
+        self.w_browser_channel.addItem("電腦上的 Google Chrome", "chrome")
+        self.w_browser_channel.addItem("電腦上的 Microsoft Edge", "msedge")
+        self.w_browser_channel.addItem("Playwright 內建 Chromium（需先執行 playwright install chromium）", "chromium")
+        f3.addRow("瀏覽器", self.w_browser_channel)
+        self.w_browser_wait = spin(0, 15000, 500, " 毫秒")
+        f3.addRow("載入後等待", self.w_browser_wait)
+        f3.addRow(hint("每次都開全新、沒登入任何帳號的臨時瀏覽器，只讀文字，不會用到你平常的 Chrome 設定檔。"
+                       "網站要求人機驗證或登入時，角色會直接說看不到。"))
+        lay.addWidget(g3)
+        lay.addWidget(hint("上網由這個程式代替模型執行（不需要瀏覽器或擴充功能）。模型必須支援工具呼叫，"
+                           "請在「AI 服務」頁勾選；不支援時仍會自動讀取使用者貼的連結。"))
+        lay.addStretch(1)
+        return w
+
+    # ===================================================== memory tab ====
+    def _build_memory_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.addWidget(self._build_database_box())
+        g = QGroupBox("記憶設定")
+        f = QFormLayout(g)
+        self.m_enabled = QCheckBox("啟用使用者記憶")
+        f.addRow("", self.m_enabled)
+        self.m_time = QTimeEdit()
+        self.m_time.setDisplayFormat("HH:mm")
+        self.m_time.timeChanged.connect(self._update_next_merge_hint)
+        f.addRow("每天幾點整理記憶", self.m_time)
+        self.m_next = hint("")
+        f.addRow("", self.m_next)
+        self.m_notes = QCheckBox("角色聊天時可以即時記下重要的事（remember 工具，所有角色立刻看得到）")
+        f.addRow("", self.m_notes)
+        self.m_traditional = QCheckBox("整理好的記憶如果是簡體中文，請模型再轉成繁體（會多呼叫一次模型）")
+        f.addRow("", self.m_traditional)
+        self.m_note_chars = spin(20, 2000, 20, " 字")
+        f.addRow("每筆即時筆記長度上限", self.m_note_chars)
+        self.m_batch = spin(20, 2000, 20, " 則")
+        f.addRow("整理時每批處理幾則訊息", self.m_batch)
+        self.m_max_chars = spin(100, 20000, 100, " 字")
+        f.addRow("每人記憶長度上限", self.m_max_chars)
+        self.m_others = spin(0, 20)
+        f.addRow("另外帶入幾位近期發言者的記憶", self.m_others)
+        self.m_prompt = QPlainTextEdit()
+        f.addRow("整理記憶的提示詞", self.m_prompt)
+        f.addRow(hint("提示詞可用的變數：{characters}（所有角色名字） {user} {max_chars} {memory} "
+                      "{messages}（即時筆記＋這段期間的訊息）\n"
+                      "整理時間到時如果程式沒開，下次啟動會補做。訊息很多時會分批整理，不會漏掉。\n"
+                      "要查看或手動修改每位使用者的記憶，請到「使用者記憶」分頁。"))
+        lay.addWidget(g, 1)
+        return w
+
+    # ---- database settings (part of the memory tab)
+    def _build_database_box(self) -> QWidget:
+        g = QGroupBox("資料庫（訊息紀錄、使用者記憶、即時筆記都存在這裡）")
+        f = QFormLayout(g)
+        self.db_form = f
+        self.db_kind = QComboBox()
+        for key, info in BACKENDS.items():
+            self.db_kind.addItem(info["label"], key)
+        self.db_kind.addItem("自訂 SQLAlchemy 網址", "custom")
+        self.db_kind.currentIndexChanged.connect(self._on_db_kind_changed)
+        f.addRow("資料庫類型", self.db_kind)
+
+        path_row = QWidget()
+        pl = QHBoxLayout(path_row)
+        pl.setContentsMargins(0, 0, 0, 0)
+        self.db_path = QLineEdit()
+        self.db_path.setPlaceholderText("fishtank.db（相對路徑會放在程式旁邊）")
+        browse = QPushButton("選擇…")
+        browse.clicked.connect(self._browse_db_file)
+        pl.addWidget(self.db_path, 1)
+        pl.addWidget(browse)
+        self.db_path_row = path_row
+        f.addRow("SQLite 檔案", path_row)
+
+        self.db_host = QLineEdit()
+        self.db_host.setPlaceholderText("localhost")
+        f.addRow("主機", self.db_host)
+        self.db_port = spin(1, 65535)
+        f.addRow("連接埠", self.db_port)
+        self.db_name = QLineEdit()
+        self.db_name.setPlaceholderText("fishtank（要先在伺服器上建立好）")
+        f.addRow("資料庫名稱", self.db_name)
+        self.db_user = QLineEdit()
+        f.addRow("帳號", self.db_user)
+        pw_box, self.db_pass = secret_field()
+        self.db_pass_row = pw_box
+        f.addRow("密碼", pw_box)
+        self.db_custom = QLineEdit()
+        self.db_custom.setPlaceholderText("例如 postgresql+psycopg://user:pass@host:5432/fishtank")
+        f.addRow("網址", self.db_custom)
+
+        self.db_preview = hint("")
+        f.addRow("實際網址", self.db_preview)
+        for wdg in (self.db_path, self.db_host, self.db_name, self.db_user, self.db_pass, self.db_custom):
+            wdg.textChanged.connect(self._update_db_preview)
+        self.db_port.valueChanged.connect(self._update_db_preview)
+
+        btns = QWidget()
+        bl = QHBoxLayout(btns)
+        bl.setContentsMargins(0, 0, 0, 0)
+        test = QPushButton("測試連線")
+        test.clicked.connect(self._test_database)
+        convert = QPushButton("把目前的資料轉換到這個資料庫…")
+        convert.clicked.connect(self._convert_database)
+        bl.addWidget(test)
+        bl.addWidget(convert)
+        bl.addStretch(1)
+        f.addRow("", btns)
+        f.addRow(hint("資料庫要先在伺服器上建立好（資料表會自動建立）。換資料庫時，按「轉換」把聊天紀錄、記憶、"
+                      "即時筆記複製過去，否則新資料庫從空的開始；存檔後要全部停止再啟動角色才會生效。"))
+        self._db_prev_kind = "sqlite"
+        return g
+
+    def _db_url(self) -> str:
+        kind = self.db_kind.currentData()
+        if kind == "sqlite":
+            return build_url("sqlite", path=self.db_path.text())
+        if kind == "custom":
+            return normalize_url(self.db_custom.text())
+        return build_url(kind, host=self.db_host.text().strip(), port=self.db_port.value(),
+                         database=self.db_name.text().strip(), user=self.db_user.text().strip(),
+                         password=self.db_pass.text())
+
+    def _set_db_url(self, url: str) -> None:
+        info = parse_url(url)
+        kind = info["kind"]
+        for wdg in (self.db_kind, self.db_path, self.db_host, self.db_port, self.db_name, self.db_user, self.db_pass):
+            wdg.blockSignals(True)
+        self.db_kind.setCurrentIndex(max(0, self.db_kind.findData(kind)))
+        self.db_path.setText(info.get("path", "fishtank.db"))
+        self.db_host.setText(info.get("host", "localhost"))
+        self.db_port.setValue(info.get("port") or (BACKENDS.get(kind) or {}).get("port") or 5432)
+        self.db_name.setText(info.get("database", "fishtank"))
+        self.db_user.setText(info.get("user", ""))
+        self.db_pass.setText(info.get("password", ""))
+        self.db_custom.setText(url if kind == "custom" else "")
+        for wdg in (self.db_kind, self.db_path, self.db_host, self.db_port, self.db_name, self.db_user, self.db_pass):
+            wdg.blockSignals(False)
+        self._db_prev_kind = kind
+        self._apply_db_kind_visibility()
+        self._update_db_preview()
+
+    def _on_db_kind_changed(self) -> None:
+        kind = self.db_kind.currentData()
+        if kind == "custom" and not self.db_custom.text().strip() and self._db_prev_kind != "custom":
+            prev = self._db_prev_kind   # start the custom URL from what the form described a moment ago
+            self.db_custom.setText(build_url("sqlite", path=self.db_path.text()) if prev == "sqlite" else
+                                   build_url(prev, host=self.db_host.text().strip(), port=self.db_port.value(),
+                                             database=self.db_name.text().strip(), user=self.db_user.text().strip(),
+                                             password=self.db_pass.text()))
+        prev_default = (BACKENDS.get(self._db_prev_kind) or {}).get("port")
+        new_default = (BACKENDS.get(kind) or {}).get("port")
+        if new_default and (self.db_port.value() in (prev_default, 1) or not prev_default):
+            self.db_port.setValue(new_default)   # follow the default port unless the owner typed their own
+        if kind not in ("sqlite", "custom") and not self.db_name.text().strip():
+            self.db_name.setText("fishtank")
+        self._db_prev_kind = kind
+        self._apply_db_kind_visibility()
+        self._update_db_preview()
+
+    def _apply_db_kind_visibility(self) -> None:
+        kind = self.db_kind.currentData()
+        server = kind not in ("sqlite", "custom")
+        self.db_form.setRowVisible(self.db_path_row, kind == "sqlite")
+        for wdg in (self.db_host, self.db_port, self.db_name, self.db_user, self.db_pass_row):
+            self.db_form.setRowVisible(wdg, server)
+        self.db_form.setRowVisible(self.db_custom, kind == "custom")
+
+    def _update_db_preview(self) -> None:
+        try:
+            self.db_preview.setText(safe_url(self._db_url()))
+        except Exception as e:  # noqa: BLE001
+            self.db_preview.setText(f"網址格式有誤：{e}")
+
+    def _browse_db_file(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(self, "SQLite 資料庫檔案", self.db_path.text() or "fishtank.db",
+                                              "SQLite 資料庫 (*.db *.sqlite *.sqlite3);;所有檔案 (*)",
+                                              options=QFileDialog.DontConfirmOverwrite)
+        if path:
+            self.db_path.setText(path)
+
+    def _test_database(self) -> None:
+        url = self._db_url()
+
+        async def job():
+            def work():
+                st = Store(url)
+                try:
+                    return st.ping()
+                finally:
+                    st.close()
+            return await asyncio.to_thread(work)
+
+        def done(result, error):
+            if error:
+                QMessageBox.critical(self, "連線失敗", f"{safe_url(url)}\n\n{explain_db_error(error)}")
+            else:
+                QMessageBox.information(self, "連線成功", f"{safe_url(url)}\n\n{result}\n資料表已確認存在（沒有的話已自動建立）。")
+
+        self.statusBar().showMessage("正在測試資料庫連線…", 5000)
+        AsyncJob(job, done)
+
+    def _convert_database(self) -> None:
+        source, target = normalize_url(self.cfg.memory.db_url), self._db_url()
+        if source == target:
+            QMessageBox.information(self, "同一個資料庫",
+                                    "上面填的就是目前使用中的資料庫。\n請先在上面選好要換過去的新資料庫，再按「轉換」。")
+            return
+        if self.runner.is_running:
+            QMessageBox.information(self, "請先停止角色",
+                                    "角色執行中會一直寫入新訊息，轉換途中的資料可能漏掉。\n"
+                                    "請先到「執行」頁按「全部停止」，再回來轉換。")
+            return
+        if QMessageBox.question(
+                self, "轉換資料庫",
+                f"從目前使用中的資料庫：\n{safe_url(source)}\n\n把聊天紀錄、使用者記憶、即時筆記、排程狀態複製到：\n"
+                f"{safe_url(target)}\n\n新資料庫已經有的資料會跳過、不會覆蓋；原本的資料庫不會被修改或刪除。"
+                "可以重複執行。要開始嗎？") != QMessageBox.Yes:
+            return
+
+        latest = [""]
+
+        async def job():
+            def work():
+                src = Store(source)
+                try:
+                    dst = Store(target)
+                    try:
+                        copied = src.copy_to(dst, progress=lambda msg: latest.__setitem__(0, msg))
+                        return copied, src.counts(), dst.counts()
+                    finally:
+                        dst.close()
+                finally:
+                    src.close()
+            return await asyncio.to_thread(work)
+
+        timer = QTimer(self)
+        timer.timeout.connect(lambda: latest[0] and self.statusBar().showMessage(f"正在轉換資料庫… {latest[0]}"))
+        timer.start(300)
+
+        def done(result, error):
+            timer.stop()
+            timer.deleteLater()
+            self.statusBar().clearMessage()
+            if error:
+                QMessageBox.critical(self, "轉換失敗", f"{explain_db_error(error)}\n\n已經複製過去的資料會保留，"
+                                     "修正問題後再按一次「轉換」，會從沒複製到的地方接著做。")
+                return
+            copied, before, after = result
+            names = {"messages": "訊息", "user_memory": "使用者記憶", "memory_notes": "即時筆記", "app_state": "排程狀態"}
+            lines = "\n".join(f"{names[k]}：新增 {copied.get(k, 0)} 筆（舊資料庫 {before[k]} 筆，新資料庫現在 {after[k]} 筆）"
+                              for k in names)
+            if QMessageBox.question(self, "轉換完成",
+                                    f"{lines}\n\n要改用新的資料庫並儲存設定嗎？\n（之後啟動角色就會用新的資料庫）"
+                                    ) == QMessageBox.Yes:
+                self.save()
+
+        self.statusBar().showMessage("正在轉換資料庫…")
+        AsyncJob(job, done)
+
+    # ================================================ user memory tab ====
+    def _build_user_memory_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+
+        top = QHBoxLayout()
+        self.um_search = QLineEdit()
+        self.um_search.setPlaceholderText("搜尋名字或 ID…")
+        self.um_search.textChanged.connect(self._fill_user_table)
+        self.um_only_mem = QCheckBox("只顯示已有記憶的人")
+        self.um_only_mem.toggled.connect(self._fill_user_table)
+        top.addWidget(self.um_search, 1)
+        top.addWidget(self.um_only_mem)
+        for label, fn in (("重新整理", self.refresh_memories), ("手動新增…", self._add_user_memory),
+                          ("立即整理所有人", lambda: self._run_memory_update(None)),
+                          ("匯出…", self._export_memories), ("匯入…", self._import_memories)):
+            b = QPushButton(label)
+            b.clicked.connect(fn)
+            top.addWidget(b)
+        lay.addLayout(top)
+
+        split = QSplitter(Qt.Horizontal)
+        self.um_table = QTableWidget(0, 6)
+        self.um_table.setHorizontalHeaderLabels(["使用者", "ID", "記憶", "待整理訊息", "即時筆記", "最後出現"])
+        hh = self.um_table.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.Stretch)
+        for col in range(1, 6):
+            hh.setSectionResizeMode(col, QHeaderView.Interactive)   # sized in _fill_user_table
+        self.um_table.verticalHeader().setVisible(False)
+        self.um_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.um_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.um_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.um_table.itemSelectionChanged.connect(self._on_user_selected)
+        split.addWidget(self.um_table)
+
+        right = QSplitter(Qt.Vertical)
+        editor_box = QWidget()
+        el = QVBoxLayout(editor_box)
+        el.setContentsMargins(0, 0, 0, 0)
+        self.um_header = QLabel("選擇左邊的使用者")
+        self.um_header.setStyleSheet("font-size: 15px; font-weight: bold;")
+        el.addWidget(self.um_header)
+        self.um_editor = QPlainTextEdit()
+        self.um_editor.setPlaceholderText("這裡是所有角色共用的、對這位使用者的記憶筆記。可以直接修改，按「儲存」生效。")
+        self.um_editor.textChanged.connect(self._on_memory_edited)
+        el.addWidget(self.um_editor, 1)
+        row = QHBoxLayout()
+        self.um_count = QLabel("")
+        row.addWidget(self.um_count, 1)
+        self.um_save = QPushButton("💾 儲存記憶")
+        self.um_revert = QPushButton("還原")
+        self.um_delete = QPushButton("刪除記憶")
+        self.um_update = QPushButton("只整理這位")
+        self.um_save.clicked.connect(self._save_memory)
+        self.um_revert.clicked.connect(self._revert_memory)
+        self.um_delete.clicked.connect(self._delete_memory)
+        self.um_update.clicked.connect(lambda: self._run_memory_update(self._mem_uid))
+        for b in (self.um_update, self.um_delete, self.um_revert, self.um_save):
+            row.addWidget(b)
+        el.addLayout(row)
+        right.addWidget(editor_box)
+
+        notes_box = QWidget()
+        nl = QVBoxLayout(notes_box)
+        nl.setContentsMargins(0, 0, 0, 0)
+        nrow = QHBoxLayout()
+        nrow.addWidget(QLabel("即時筆記（角色聊天時記下的，還沒整理進上面的記憶）"), 1)
+        self.um_note_delete = QPushButton("刪除選取的筆記")
+        self.um_note_delete.clicked.connect(self._delete_note)
+        nrow.addWidget(self.um_note_delete)
+        nl.addLayout(nrow)
+        self.um_notes = QListWidget()
+        self.um_notes.setWordWrap(True)
+        nl.addWidget(self.um_notes, 1)
+        right.addWidget(notes_box)
+
+        msg_box = QWidget()
+        ml = QVBoxLayout(msg_box)
+        ml.setContentsMargins(0, 0, 0, 0)
+        ml.addWidget(QLabel("這位使用者最近的訊息（唯讀，方便對照）"))
+        self.um_messages = QPlainTextEdit()
+        self.um_messages.setReadOnly(True)
+        ml.addWidget(self.um_messages, 1)
+        right.addWidget(msg_box)
+        right.setSizes([380, 150, 200])
+        split.addWidget(right)
+        split.setSizes([420, 680])
+        lay.addWidget(split, 1)
+        lay.addWidget(hint("記憶由所有角色共用。手動修改後，之後 AI 自動整理時會以你改過的內容為基礎繼續更新。"
+                           "刪除記憶後，下次整理會從這位使用者的訊息重新整理。"))
+
+        self._users: list[dict] = []
+        self._view: list[dict] = []
+        self._mem_uid: int | None = None
+        self._mem_original = ""
+        self._mem_expected: str | None = None
+        self._mem_dirty = False
+        self._mem_loading = False
+        self._set_editor_enabled(False)
+        return w
+
+    # ---- helpers
+    def _active_db_url(self) -> str:
+        """The database the characters use: the running one, else the saved setting (not unsaved form edits)."""
+        return self.runner.db_url or self.cfg.memory.db_url
+
+    def _db(self, work, failed_title: str = "資料庫錯誤"):
+        """Run `work(store)` on the GUI's own database thread and return its result.
+
+        The window keeps repainting and stays movable while it waits (a slow or unreachable database server no
+        longer freezes it); its controls are disabled meanwhile so nothing else starts halfway. The connection
+        is opened in that thread and reused. On failure a plain-language message is shown and DB_FAILED is
+        returned."""
+        url = self._active_db_url()
+        if not hasattr(self, "_db_pool"):
+            self._db_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gui-db")
+            self._db_store: Store | None = None
+            self._db_store_url: str | None = None
+
+        def run():
+            if self._db_store_url != url:
+                if self._db_store is not None:
+                    self._db_store.close()
+                self._db_store, self._db_store_url = None, None
+                self._db_store, self._db_store_url = Store(url), url
+            return work(self._db_store)
+
+        fut = self._db_pool.submit(run)
+        if not fut.done():
+            loop, timer = QEventLoop(), QTimer()
+            timer.timeout.connect(lambda: fut.done() and loop.quit())
+            slow = QTimer(singleShot=True)
+            central = self.centralWidget()
+
+            def show_busy():   # only for waits long enough to notice
+                central.setEnabled(False)
+                QApplication.setOverrideCursor(QCursor(Qt.BusyCursor))
+                self.statusBar().showMessage(f"正在等資料庫回應…（{safe_url(url)}）")
+            slow.timeout.connect(show_busy)
+            slow.start(250)
+            timer.start(15)
+            try:
+                if not fut.done():
+                    loop.exec()
+            finally:
+                timer.stop()
+                slow.stop()
+                if not central.isEnabled():
+                    central.setEnabled(True)
+                    QApplication.restoreOverrideCursor()
+                    self.statusBar().clearMessage()
+        try:
+            return fut.result()
+        except Exception as e:  # noqa: BLE001
+            log.warning("資料庫操作失敗: %s", e)
+            QMessageBox.warning(self, failed_title, f"{safe_url(url)}\n\n{explain_db_error(e)}")
+            return DB_FAILED
+
+    def _close_db(self) -> None:
+        if hasattr(self, "_db_pool"):
+            store = self._db_store
+            self._db_pool.submit(lambda: store and store.close())
+            self._db_pool.shutdown(wait=False)
+            del self._db_pool
+
+    def _export_memories(self) -> None:
+        if self._mem_dirty and QMessageBox.question(
+                self, "尚未儲存", "正在編輯的記憶還沒儲存，匯出的會是資料庫裡的版本。要繼續嗎？") != QMessageBox.Yes:
+            return
+        got = self._db(lambda st: (st.memories_for_export(), safe_url(st.url)), "匯出失敗")
+        if got is DB_FAILED:
+            return
+        users, source = got
+        if not users:
+            QMessageBox.information(self, "沒有記憶", "資料庫裡還沒有任何使用者記憶或即時筆記。")
+            return
+        default = Path(self.config_path).resolve().parent / f"記憶匯出_{datetime.now():%Y%m%d_%H%M}.json"
+        path, chosen = QFileDialog.getSaveFileName(
+            self, "匯出使用者記憶", str(default),
+            "JSON（完整資料，可備份或給其他程式用） (*.json);;Markdown（方便閱讀） (*.md)")
+        if not path:
+            return
+        path = Path(path)
+        if not path.suffix:
+            path = path.with_suffix(".md" if "Markdown" in chosen else ".json")
+        try:
+            export_memories(users, path, source)
+        except OSError as e:
+            QMessageBox.warning(self, "匯出失敗", f"寫不進檔案：{e}")
+            return
+        notes = sum(len(u["notes"]) for u in users)
+        QMessageBox.information(self, "匯出完成", f"已匯出 {len(users)} 位使用者的記憶、{notes} 則即時筆記到：\n{path}")
+
+    def _import_memories(self) -> None:
+        if not self._confirm_discard():
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "匯入使用者記憶", str(Path(self.config_path).resolve().parent),
+                                              "記憶匯出檔 JSON (*.json);;所有檔案 (*)")
+        if not path:
+            return
+        try:
+            users = load_json(Path(path))
+        except ImportError_ as e:
+            QMessageBox.warning(self, "無法匯入", str(e))
+            return
+        except OSError as e:
+            QMessageBox.warning(self, "無法匯入", f"讀不到檔案：{e}")
+            return
+        if not users:
+            QMessageBox.information(self, "沒有資料", "這個檔案裡沒有任何使用者記憶。")
+            return
+        got = self._db(lambda st: ({u["user_id"]: u["memory"] for u in st.memories_for_export()}, safe_url(st.url)),
+                       "無法匯入")
+        if got is DB_FAILED:
+            return
+        current, target = got
+        clash = [u for u in users if u["memory"].strip() and current.get(u["user_id"], "").strip()
+                 and current[u["user_id"]] != u["memory"]]
+        n_mem = sum(1 for u in users if u["memory"].strip())
+        n_notes = sum(len(u["notes"]) for u in users)
+        msg = (f"檔案裡有 {len(users)} 位使用者：{n_mem} 份記憶、{n_notes} 則即時筆記。\n"
+               f"匯入到：{target}\n\n即時筆記會加進去（已經有的同一則會跳過）。")
+        overwrite = False
+        if clash:
+            names = "、".join(u["user_name"] for u in clash[:8]) + ("…" if len(clash) > 8 else "")
+            box = QMessageBox(QMessageBox.Question, "匯入記憶",
+                              f"{msg}\n\n其中 {len(clash)} 位在資料庫裡已經有不一樣的記憶：{names}\n"
+                              "這些人要怎麼處理？", parent=self)
+            keep_btn = box.addButton("保留資料庫裡的", QMessageBox.AcceptRole)
+            over_btn = box.addButton("用檔案的覆蓋", QMessageBox.DestructiveRole)
+            box.addButton("取消", QMessageBox.RejectRole)
+            box.setDefaultButton(keep_btn)
+            box.exec()
+            if box.clickedButton() not in (keep_btn, over_btn):
+                return
+            overwrite = box.clickedButton() is over_btn
+        elif QMessageBox.question(self, "匯入記憶", f"{msg}\n\n要開始嗎？") != QMessageBox.Yes:
+            return
+        result = self._db(lambda st: st.import_memories(users, overwrite=overwrite), "匯入失敗（沒有寫入任何資料）")
+        if result is DB_FAILED:
+            return
+        self._mem_dirty = False
+        self.refresh_memories()
+        QMessageBox.information(self, "匯入完成",
+                                f"新增記憶 {result['added']} 份、覆蓋 {result['replaced']} 份、"
+                                f"保留原本的 {result['kept']} 份；新增即時筆記 {result['notes']} 則。")
+
+    def _set_editor_enabled(self, on: bool) -> None:
+        for wdg in (self.um_editor, self.um_save, self.um_revert, self.um_delete, self.um_update):
+            wdg.setEnabled(on)
+
+    def _confirm_discard(self) -> bool:
+        """If the memory editor has unsaved changes, ask what to do. False = stay where we are."""
+        if not self._mem_dirty:
+            return True
+        name = self._current_user()["name"] if self._current_user() else ""
+        ans = QMessageBox.question(self, "尚未儲存", f"對「{name}」的記憶還沒儲存，要儲存嗎？",
+                                   QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel)
+        if ans == QMessageBox.Save:
+            return self._save_memory()
+        if ans == QMessageBox.Discard:
+            self._mem_dirty = False
+            return True
+        return False
+
+    def _current_user(self) -> dict | None:
+        return next((u for u in self._users if u["user_id"] == self._mem_uid), None)
+
+    # ---- list
+    def refresh_memories(self) -> None:
+        if not self._confirm_discard():
+            return
+        users = self._db(lambda st: st.all_users(), "無法讀取使用者記憶")
+        if users is DB_FAILED:
+            return
+        # keep people added by hand that have no memory yet
+        manual = [u for u in self._users if u.get("manual") and u["user_id"] not in {x["user_id"] for x in users}]
+        self._users = manual + users
+        self._fill_user_table()
+
+    def _fill_user_table(self) -> None:
+        q = self.um_search.text().strip().lower()
+        only = self.um_only_mem.isChecked()
+        self._view = [u for u in self._users
+                      if (not q or q in u["name"].lower() or q in str(u["user_id"]))
+                      and (not only or u["memory"] is not None)]
+        self.um_table.blockSignals(True)
+        self.um_table.setRowCount(len(self._view))
+        select_row = -1
+        for i, u in enumerate(self._view):
+            mem = u["memory"]
+            when = datetime.fromtimestamp(u["last_seen"]).strftime("%m-%d %H:%M") if u["last_seen"] else ""
+            vals = (u["name"], str(u["user_id"]), f"{len(mem.memory)} 字" if mem and mem.memory.strip() else "—",
+                    str(u["pending"]) if u["pending"] else "", str(u["notes"]) if u["notes"] else "", when)
+            for j, val in enumerate(vals):
+                self.um_table.setItem(i, j, QTableWidgetItem(val))
+            if u["user_id"] == self._mem_uid:
+                select_row = i
+        if select_row >= 0:
+            self.um_table.selectRow(select_row)
+        else:
+            self.um_table.clearSelection()
+        self.um_table.blockSignals(False)
+        # size the small columns from the actual text: the Windows 11 style adds cell padding that
+        # Qt's automatic sizing leaves out, which made them collapse to "..."
+        fm = self.um_table.fontMetrics()
+        for col in range(1, self.um_table.columnCount()):
+            texts = [self.um_table.horizontalHeaderItem(col).text()]
+            texts += [self.um_table.item(r, col).text() for r in range(self.um_table.rowCount())]
+            self.um_table.horizontalHeader().resizeSection(col, max(fm.horizontalAdvance(t) for t in texts) + 36)
+        if select_row < 0 and self._mem_uid is not None and not self._mem_dirty:
+            self._show_user(None)
+        elif select_row >= 0 and not self._mem_dirty:
+            self._show_user(self._view[select_row])
+
+    def _on_user_selected(self) -> None:
+        rows = self.um_table.selectionModel().selectedRows()
+        user = self._view[rows[0].row()] if rows else None
+        if user and user["user_id"] == self._mem_uid:
+            return
+        if not self._confirm_discard():
+            # go back to the user being edited
+            self.um_table.blockSignals(True)
+            for i, u in enumerate(self._view):
+                if u["user_id"] == self._mem_uid:
+                    self.um_table.selectRow(i)
+            self.um_table.blockSignals(False)
+            return
+        self._show_user(user)
+
+    def _show_user(self, user: dict | None) -> None:
+        self._mem_loading = True
+        self._mem_uid = user["user_id"] if user else None
+        self._mem_original = user["memory"].memory if user and user["memory"] else ""
+        # what the database held when editing started (None = no note yet); checked again when saving
+        self._mem_expected = user["memory"].memory if user and user["memory"] else None
+        self.um_editor.setPlainText(self._mem_original)
+        self._mem_dirty = False
+        self._mem_loading = False
+        self._set_editor_enabled(user is not None)
+        self._update_memory_labels()
+        self.um_messages.clear()
+        self.um_notes.clear()
+        self.um_note_delete.setEnabled(False)
+        if not user:
+            return
+        got = self._db(lambda st: (st.messages_by_author(user["user_id"], 50), st.notes_for(user["user_id"])),
+                       "無法讀取這位使用者的資料")
+        if got is DB_FAILED or self._mem_uid != user["user_id"]:
+            return
+        msgs, notes = got
+        for n in notes:
+            item = QListWidgetItem(f"[{datetime.fromtimestamp(n.created_at):%m-%d %H:%M}]（{n.written_by}記下）{n.note}")
+            item.setData(Qt.UserRole, n.id)
+            self.um_notes.addItem(item)
+        self.um_note_delete.setEnabled(bool(notes))
+        self.um_messages.setPlainText("\n".join(
+            f"[{datetime.fromtimestamp(m.created_at):%m-%d %H:%M}] {m.content}" for m in msgs) or "（資料庫裡沒有這位的訊息）")
+        self.um_messages.moveCursor(QTextCursor.End)
+
+    def _on_memory_edited(self) -> None:
+        if self._mem_loading:
+            return
+        self._mem_dirty = self.um_editor.toPlainText() != self._mem_original
+        self._update_memory_labels()
+
+    def _update_memory_labels(self) -> None:
+        user = self._current_user()
+        if not user:
+            self.um_header.setText("選擇左邊的使用者")
+            self.um_count.setText("")
+            return
+        mem = user["memory"]
+        when = datetime.fromtimestamp(mem.updated_at).strftime("%Y-%m-%d %H:%M") if mem and mem.updated_at else "還沒有記憶"
+        star = "　● 未儲存" if self._mem_dirty else ""
+        self.um_header.setText(f"{user['name']}（ID {user['user_id']}）　最後更新：{when}{star}")
+        n, limit = len(self.um_editor.toPlainText()), self.m_max_chars.value()
+        self.um_count.setText(f"{n} / {limit} 字" + ("（超過上限，AI 整理時會被精簡）" if n > limit else ""))
+
+    # ---- actions
+    def _save_memory(self) -> bool:
+        """Save the edited note, unless it changed in the database since editing started
+        (e.g. the AI consolidated it meanwhile); then ask instead of silently overwriting."""
+        user = self._current_user()
+        if not user:
+            return False
+        text, expected = self.um_editor.toPlainText(), self._mem_expected
+
+        def try_save(st):
+            ok = st.save_memory_if_unchanged(user["user_id"], user["name"], text, expected)
+            return ok, None if ok else st.get_memory(user["user_id"])
+        got = self._db(try_save, "儲存失敗")
+        if got is DB_FAILED:
+            return False
+        ok, latest = got
+        if not ok:
+            choice = self._ask_memory_conflict(user["name"], latest.memory if latest else None)
+            if choice == "overwrite":
+                if self._db(lambda st: st.save_memory(user["user_id"], user["name"], text), "儲存失敗") is DB_FAILED:
+                    return False
+                ok = True
+        if not ok:
+            if choice == "reload":
+                self._mem_dirty = False
+                user["memory"] = latest
+                self._show_user(user)
+                self.statusBar().showMessage(f"已載入「{user['name']}」最新的記憶，你的修改沒有儲存", 6000)
+                return True    # the edit was deliberately dropped, so moving on is fine
+            return False
+        self._mem_dirty = False
+        self.statusBar().showMessage(f"已儲存對「{user['name']}」的記憶", 4000)
+        user.pop("manual", None)
+        self.refresh_memories()
+        return True
+
+    def _ask_memory_conflict(self, name: str, latest: str | None) -> str:
+        """The note changed while you were editing. Returns "reload", "overwrite" or "cancel"."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("記憶已經被更新")
+        if latest is None:
+            box.setText(f"你編輯的這段期間，對「{name}」的記憶已經被刪除了。")
+        else:
+            box.setText(f"你編輯的這段期間，對「{name}」的記憶已經被更新了（可能是 AI 剛整理過）。\n"
+                        "要怎麼處理你的修改？")
+            box.setDetailedText(f"資料庫裡最新的內容：\n\n{latest}")
+        reload_btn = box.addButton("載入最新內容（放棄我的修改）", QMessageBox.AcceptRole)
+        overwrite_btn = box.addButton("用我的修改覆蓋", QMessageBox.DestructiveRole)
+        box.addButton("取消", QMessageBox.RejectRole)
+        box.exec()
+        clicked = box.clickedButton()
+        return "reload" if clicked is reload_btn else "overwrite" if clicked is overwrite_btn else "cancel"
+
+    def _delete_note(self) -> None:
+        item = self.um_notes.currentItem()
+        if item is None:
+            return
+        if QMessageBox.question(self, "刪除筆記", f"刪除這筆即時筆記？\n\n{item.text()}") != QMessageBox.Yes:
+            return
+        note_id = item.data(Qt.UserRole)
+        if self._db(lambda st: st.delete_note(note_id), "刪除失敗") is not DB_FAILED:
+            self.um_notes.takeItem(self.um_notes.row(item))
+            self.um_note_delete.setEnabled(self.um_notes.count() > 0)
+            user = self._current_user()
+            if user:
+                user["notes"] = self.um_notes.count()
+            self._fill_user_table()
+
+    def _revert_memory(self) -> None:
+        self._mem_loading = True
+        self.um_editor.setPlainText(self._mem_original)
+        self._mem_loading = False
+        self._mem_dirty = False
+        self._update_memory_labels()
+
+    def _delete_memory(self) -> None:
+        user = self._current_user()
+        if not user or not user["memory"]:
+            if user and user.get("manual"):
+                self._users.remove(user)
+                self._mem_dirty = False
+                self._fill_user_table()
+            return
+        if QMessageBox.question(self, "刪除記憶", f"刪除對「{user['name']}」的記憶？\n"
+                                "刪除後無法復原；下次整理時會從這位使用者的訊息重新整理。") != QMessageBox.Yes:
+            return
+        if self._db(lambda st: st.delete_memory(user["user_id"]), "刪除失敗") is not DB_FAILED:
+            self._mem_dirty = False
+            self.refresh_memories()
+
+    def _add_user_memory(self) -> None:
+        if not self._confirm_discard():
+            return
+        uid_text, ok = QInputDialog.getText(self, "手動新增", "Discord 使用者 ID（在 Discord 對使用者按右鍵 →「複製使用者 ID」）：")
+        if not ok:
+            return
+        uid_text = uid_text.strip()
+        if not uid_text.isdigit():
+            QMessageBox.warning(self, "ID 格式不對", "使用者 ID 應該是一串數字。")
+            return
+        uid = int(uid_text)
+        existing = next((u for u in self._users if u["user_id"] == uid), None)
+        if existing is None:
+            name, ok = QInputDialog.getText(self, "手動新增", "這位使用者的名字（顯示用）：")
+            if not ok:
+                return
+            existing = {"user_id": uid, "name": name.strip() or uid_text, "messages": 0, "last_seen": None,
+                        "pending": 0, "memory": None, "manual": True}
+            self._users.insert(0, existing)
+        self.um_search.clear()
+        self.um_only_mem.setChecked(False)
+        self._mem_uid = uid
+        self._fill_user_table()
+        self._show_user(existing)
+        self.um_editor.setFocus()
+
+    def _run_memory_update(self, only_user: int | None) -> None:
+        if not self._confirm_discard():
+            return
+        cfg = self.collect()
+        if cfg is None:
+            return
+        who = self._current_user()["name"] if only_user is not None and self._current_user() else "所有人"
+
+        def done(result, error):
+            if error:
+                QMessageBox.critical(self, "整理記憶失敗", f"{type(error).__name__}: {error}")
+            elif result is None:
+                QMessageBox.information(self, "正在整理中",
+                                        "目前已經有記憶整理在進行（可能是每日排程整理），這次沒有執行。\n"
+                                        "等它完成後再按一次就好。")
+            elif not result:
+                QMessageBox.information(self, "完成", f"{who}沒有需要整理的新訊息或筆記。")
+            else:
+                QMessageBox.information(self, "完成", f"已更新 {result} 位使用者的記憶。")
+            self.refresh_memories()
+
+        self.statusBar().showMessage(f"正在用 AI 整理{who}的記憶…", 10000)
+        fut = self.runner.submit(lambda hub: hub.update_memories(only_user=only_user))
+        if fut is not None:   # bots are running: use their loop and LLM clients
+            FutureBridge(fut, done, self)
+            return
+
+        names = [p.name for p in cfg.personas if p.enabled] or [p.name for p in cfg.personas]
+
+        async def job():
+            store, pool = Store(self._active_db_url()), LLMPool()
+            try:
+                return await update_memories(store, cfg, pool, names, only_user=only_user)
+            finally:
+                await pool.close()
+                store.close()
+
+        AsyncJob(job, done)
+
+    # ========================================== form <-> config mapping ====
+    def load_into_form(self, cfg: AppConfig) -> None:
+        self._loading = True
+        d = cfg.discord
+        self.d_allowed.setText(ids_to_text(d.allowed_channels))
+        self.d_ignored.setText(ids_to_text(d.ignored_channels))
+        self.d_dm.setChecked(d.respond_in_dm)
+        self.d_ignore_bots.setChecked(d.ignore_bots)
+        self.d_mention_reply.setChecked(d.mention_author_on_reply)
+        self.d_char_chat.setChecked(d.allow_character_chat)
+        self.d_chain.setValue(d.character_chain_limit)
+
+        self._providers = [p.model_copy(deep=True) for p in cfg.providers]
+        self.p_list.clear()
+        self.p_list.addItems([p.name for p in self._providers])
+        self._prov_idx = -1
+
+        self._personas = [p.model_copy(deep=True) for p in cfg.personas]
+        self.a_list.clear()
+        self.a_list.addItems([p.name for p in self._personas])
+        self._pers_idx = -1
+        self._loading = False
+        self._refresh_routing()
+
+        self.p_list.setCurrentRow(0 if self._providers else -1)
+        self._on_provider_row(self.p_list.currentRow())
+        self.a_list.setCurrentRow(0 if self._personas else -1)
+        self._on_persona_row(self.a_list.currentRow())
+
+        self._refresh_routing()
+        self._set_combo_data(self.r_chat, cfg.routing.chat)
+        self._set_combo_data(self.r_vision, cfg.routing.vision)
+        self._set_combo_data(self.r_memory, cfg.routing.memory)
+        self._set_combo_data(self.r_interject, cfg.routing.interject)
+
+        t = cfg.transcription
+        self._set_combo_data(self.t_mode, t.mode)
+        self.t_url.setText(t.base_url)
+        self.t_key.setText(t.api_key)
+        self.t_model.setText(t.model)
+        self.t_lang.setText(t.language)
+        self.t_local_model.setText(t.local_model)
+        self.t_local_device.setCurrentText(t.local_device)
+        self.t_all.setChecked(t.transcribe_all)
+
+        b = cfg.behavior
+        self.b_history.setValue(b.history_limit)
+        self.b_max_chars.setValue(b.max_reply_chars)
+        self.b_typing.setChecked(b.show_typing)
+        self.b_think.setChecked(b.strip_think)
+        self.b_max_images.setValue(b.max_images)
+        self.b_img_side.setValue(b.image_max_side)
+        self.b_video_frames.setValue(b.video_frames)
+        self.b_video_mb.setValue(b.max_video_mb)
+        self.b_error.setText(b.error_reply)
+        self.b_extra.setPlainText(b.extra_instructions)
+
+        i = cfg.interject
+        self.i_enabled.setChecked(i.enabled)
+        self.i_prob.setValue(i.probability)
+        self.i_idle.setValue(i.idle_seconds)
+        self.i_cooldown.setValue(i.cooldown_seconds)
+        self.i_min_msgs.setValue(i.min_new_messages)
+        self.i_mention.setChecked(i.mention_user)
+        self.i_skip.setChecked(i.let_model_skip)
+
+        wc = cfg.web
+        self.w_enabled.setChecked(wc.enabled)
+        self.w_search.setChecked(wc.search_enabled)
+        self.w_searx.setText(wc.searxng_url)
+        self.w_brave.setText(wc.brave_api_key)
+        self.w_max_results.setValue(wc.max_results)
+        self.w_rounds.setValue(wc.tool_rounds)
+        self.w_interject.setChecked(wc.tools_when_interjecting)
+        self.w_links.setChecked(wc.read_links_in_messages)
+        self.w_max_links.setValue(wc.max_links)
+        self.w_page_chars.setValue(wc.max_page_chars)
+        self.w_timeout.setValue(wc.timeout)
+        self.w_private.setChecked(wc.allow_private_hosts)
+        self._set_combo_data(self.w_browser_mode, wc.browser_mode)
+        self._set_combo_data(self.w_browser_channel, wc.browser_channel)
+        self.w_browser_wait.setValue(wc.browser_wait_ms)
+
+        m = cfg.memory
+        self.m_enabled.setChecked(m.enabled)
+        self._set_db_url(m.db_url)
+        hh_, mm_ = (m.consolidate_time.split(":") + ["0"])[:2]
+        self.m_time.setTime(QTime(int(hh_) if hh_.isdigit() else 4, int(mm_) if mm_.isdigit() else 0))
+        self.m_notes.setChecked(m.realtime_notes)
+        self.m_traditional.setChecked(m.force_traditional)
+        self.m_note_chars.setValue(m.max_note_chars)
+        self.m_batch.setValue(m.batch_messages)
+        self._update_next_merge_hint()
+        self.m_max_chars.setValue(m.max_memory_chars)
+        self.m_others.setValue(m.include_others)
+        self.m_prompt.setPlainText(m.update_prompt)
+        self._log_level = cfg.log_level
+
+    def collect(self) -> AppConfig | None:
+        """Build an AppConfig from the form; shows an error and returns None if invalid."""
+        try:
+            self._commit_provider()
+            self._commit_persona()
+            names = [p.name for p in self._providers]
+            dup = {n for n in names if names.count(n) > 1}
+            if dup:
+                raise ValueError(f"AI 服務名稱重複：{', '.join(dup)}")
+            pnames = [p.name for p in self._personas]
+            if len(set(pnames)) != len(pnames):
+                raise ValueError("角色名稱不能重複")
+            tokens = [p.discord_token for p in self._personas if p.discord_token]
+            if len(set(tokens)) != len(tokens):
+                raise ValueError("不同角色不能用同一個 Discord bot token")
+            cfg = AppConfig.model_validate({
+                "discord": {
+                    "allowed_channels": text_to_ids(self.d_allowed.text()),
+                    "ignored_channels": text_to_ids(self.d_ignored.text()),
+                    "respond_in_dm": self.d_dm.isChecked(),
+                    "ignore_bots": self.d_ignore_bots.isChecked(),
+                    "mention_author_on_reply": self.d_mention_reply.isChecked(),
+                    "allow_character_chat": self.d_char_chat.isChecked(),
+                    "character_chain_limit": self.d_chain.value(),
+                },
+                "providers": [p.model_dump() for p in self._providers],
+                "routing": {
+                    "chat": self.r_chat.currentData() or "",
+                    "vision": self.r_vision.currentData() or "",
+                    "memory": self.r_memory.currentData() or "",
+                    "interject": self.r_interject.currentData() or "",
+                },
+                "transcription": {
+                    "mode": self.t_mode.currentData(),
+                    "base_url": self.t_url.text().strip(),
+                    "api_key": self.t_key.text().strip(),
+                    "model": self.t_model.text().strip(),
+                    "language": self.t_lang.text().strip(),
+                    "local_model": self.t_local_model.text().strip() or "small",
+                    "local_device": self.t_local_device.currentText(),
+                    "transcribe_all": self.t_all.isChecked(),
+                },
+                "personas": [p.model_dump() for p in self._personas],
+                "web": {
+                    "enabled": self.w_enabled.isChecked(),
+                    "search_enabled": self.w_search.isChecked(),
+                    "searxng_url": self.w_searx.text().strip(),
+                    "brave_api_key": self.w_brave.text().strip(),
+                    "max_results": self.w_max_results.value(),
+                    "tool_rounds": self.w_rounds.value(),
+                    "tools_when_interjecting": self.w_interject.isChecked(),
+                    "read_links_in_messages": self.w_links.isChecked(),
+                    "max_links": self.w_max_links.value(),
+                    "max_page_chars": self.w_page_chars.value(),
+                    "timeout": self.w_timeout.value(),
+                    "allow_private_hosts": self.w_private.isChecked(),
+                    "browser_mode": self.w_browser_mode.currentData(),
+                    "browser_channel": self.w_browser_channel.currentData(),
+                    "browser_wait_ms": self.w_browser_wait.value(),
+                },
+                "behavior": {
+                    "history_limit": self.b_history.value(),
+                    "max_reply_chars": self.b_max_chars.value(),
+                    "show_typing": self.b_typing.isChecked(),
+                    "strip_think": self.b_think.isChecked(),
+                    "max_images": self.b_max_images.value(),
+                    "image_max_side": self.b_img_side.value(),
+                    "video_frames": self.b_video_frames.value(),
+                    "max_video_mb": self.b_video_mb.value(),
+                    "error_reply": self.b_error.text(),
+                    "extra_instructions": self.b_extra.toPlainText(),
+                },
+                "interject": {
+                    "enabled": self.i_enabled.isChecked(),
+                    "probability": self.i_prob.value(),
+                    "idle_seconds": self.i_idle.value(),
+                    "cooldown_seconds": self.i_cooldown.value(),
+                    "min_new_messages": self.i_min_msgs.value(),
+                    "mention_user": self.i_mention.isChecked(),
+                    "let_model_skip": self.i_skip.isChecked(),
+                },
+                "memory": {
+                    "enabled": self.m_enabled.isChecked(),
+                    "db_url": self._db_url(),
+                    "consolidate_time": self.m_time.time().toString("HH:mm"),
+                    "realtime_notes": self.m_notes.isChecked(),
+                    "force_traditional": self.m_traditional.isChecked(),
+                    "max_note_chars": self.m_note_chars.value(),
+                    "batch_messages": self.m_batch.value(),
+                    "max_memory_chars": self.m_max_chars.value(),
+                    "include_others": self.m_others.value(),
+                    "update_prompt": self.m_prompt.toPlainText(),
+                },
+                "log_level": self._log_level,
+            })
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "設定有誤", str(e))
+            return None
+        return cfg
+
+    def save(self, quiet: bool = False) -> bool:
+        cfg = self.collect()
+        if cfg is None:
+            return False
+        try:
+            save_config(cfg, self.config_path)
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.critical(self, "儲存失敗", str(e))
+            return False
+        self.cfg = cfg
+        log.info("設定已儲存到 %s", self.config_path)
+        self._refresh_run_table()
+        if self.runner.is_running:
+            self.runner.apply_config(cfg)
+            changed = [p.name for p in cfg.personas
+                       if p.id in self.runner.tokens and self.runner.tokens[p.id] != p.discord_token]
+            notes = []
+            if changed:
+                notes.append(f"這些角色的 token 改了，要重新啟動該角色才生效：{'、'.join(changed)}")
+            if self.runner.db_url and self.runner.db_url != cfg.memory.db_url:
+                notes.append("資料庫 URL 改了，要全部停止再啟動才生效。")
+            if notes and not quiet:
+                QMessageBox.information(self, "需要重新啟動", "\n".join(notes))
+        if not quiet:
+            self.statusBar().showMessage("設定已儲存", 3000)
+        return True
+
+    def reload(self) -> None:
+        try:
+            self.cfg = load_config(self.config_path)
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.critical(self, "讀取失敗", str(e))
+            return
+        self.load_into_form(self.cfg)
+        self.statusBar().showMessage("已重新載入設定檔", 3000)
+
+    def _update_next_merge_hint(self) -> None:
+        nxt = next_scheduled_time(self.m_time.time().toString("HH:mm"))
+        self.m_next.setText(f"下次整理：{nxt:%Y-%m-%d %H:%M}（儲存設定後生效，執行中也會即時套用）")
+
+    def _on_tab_changed(self, index: int) -> None:
+        if self.tabs.tabText(index) == "使用者記憶":
+            self.refresh_memories()
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if not self._confirm_discard():
+            event.ignore()
+            return
+        if self.runner.is_running:
+            self.runner.stop_all(wait=8)
+        self._close_db()
+        super().closeEvent(event)
+
+
+DB_FAILED = object()   # what MainWindow._db returns when the database call failed (the owner was told)
+
+# ---------------------------------------------------------------- entry ----
+def run_gui(config_path: Path) -> int:
+    app = QApplication.instance() or QApplication(sys.argv)
+    app.setApplicationName("Discord AI 魚缸")
+    handler = QtLogHandler()
+    first_run = not config_path.exists()
+    level = load_config(config_path).log_level   # creates a blank default file on first run
+    setup_logging(level, handler)
+    win = MainWindow(config_path, first_run=first_run)
+    handler.record.connect(win.append_log)
+    win.show()
+    if first_run:
+        win.tabs.setCurrentIndex(4)
+        QMessageBox.information(win, "第一次使用", f"已建立空白設定檔：\n{config_path}\n\n"
+                                "請在「角色」頁為每個角色填入各自的 Discord bot token，"
+                                "在「AI 服務」頁設定 AI 伺服器與 API key，按「儲存設定」，再到「執行」頁啟動。")
+    return app.exec()

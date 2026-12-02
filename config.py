@@ -1,0 +1,256 @@
+"""Settings model, stored as YAML. Everything (tokens, API keys) is plain text on purpose: it runs locally."""
+from __future__ import annotations
+
+import hashlib
+import uuid
+from pathlib import Path
+from typing import Literal
+
+import yaml
+from pydantic import BaseModel, Field
+
+DEFAULT_CONFIG_PATH = Path("config.yaml")
+
+
+class ProviderConfig(BaseModel):
+    """One AI server. `type` decides which API dialect is spoken."""
+    name: str = "預設"
+    type: Literal["openai", "anthropic"] = "openai"
+    base_url: str = ""                         # "" = the official endpoint of the chosen API type
+    api_key: str = ""
+    model: str = ""
+    temperature: float | None = 0.8           # None = do not send (some reasoning models reject it)
+    max_tokens: int = 1024
+    max_tokens_param: Literal["max_tokens", "max_completion_tokens"] = "max_tokens"  # OpenAI dialect only
+    timeout: float = 120.0
+    supports_vision: bool = True
+    max_images_per_request: int = 0          # server's cap on images in one request (e.g. --vision-max-images); 0 = none
+    supports_video: bool = False             # whole video sent to the model (OpenAI dialect `video_url`); off = frames
+    reasoning_effort: str = ""               # thinking effort, "" = not sent (server default); none / low / medium /
+                                             # high / ... OpenAI: `reasoning_effort`; Anthropic: adaptive thinking + effort
+    supports_tools: bool = True              # function calling (web search); off = only pasted links are read
+    extra_headers: dict[str, str] = Field(default_factory=dict)
+    extra_body: dict = Field(default_factory=dict)  # extra JSON fields merged into each request
+
+
+class RoutingConfig(BaseModel):
+    """Which provider (by name) does which job. Empty = same as `chat`."""
+    chat: str = "預設"
+    vision: str = ""      # used to describe images when the chat provider has no vision
+    memory: str = ""
+    interject: str = ""
+
+
+class TranscriptionConfig(BaseModel):
+    mode: Literal["disabled", "openai", "local"] = "disabled"
+    # openai mode: any server exposing POST {base_url}/audio/transcriptions (OpenAI, faster-whisper-server, LocalAI, ...)
+    base_url: str = ""
+    api_key: str = ""
+    model: str = "whisper-1"
+    language: str = ""   # "" = auto detect, e.g. "zh"
+    # local mode: faster-whisper (pip install faster-whisper)
+    local_model: str = "small"
+    local_device: str = "auto"
+    transcribe_all: bool = False  # also transcribe voice messages not addressed to the bot (so it can "hear" for interjections)
+
+
+class WebConfig(BaseModel):
+    enabled: bool = True                  # master switch for everything web (search + reading pages)
+    # search tries, in order: SearXNG (if a URL is set) -> Brave Search API (if a key is set)
+    search_enabled: bool = True
+    searxng_url: str = ""                 # e.g. http://127.0.0.1:8888 ; "" = skip
+    brave_api_key: str = ""               # "" = skip
+    max_results: int = 5
+    read_links_in_messages: bool = True   # links people paste are read and given to the model
+    max_links: int = 2
+    max_page_chars: int = 4000
+    tool_rounds: int = 3                  # max search / read steps per reply
+    tools_when_interjecting: bool = False
+    allow_private_hosts: bool = False     # allow reading localhost / LAN addresses (unsafe on public servers)
+    # headless browser (Playwright) for pages that need JavaScript: off / fallback (when plain reading fails) / always
+    browser_mode: Literal["off", "fallback", "always"] = "fallback"
+    browser_channel: Literal["chrome", "msedge", "chromium"] = "chrome"   # chromium = Playwright's own download
+    browser_wait_ms: int = 1500
+    timeout: float = 20
+
+
+def new_persona_id() -> str:
+    return uuid.uuid4().hex[:8]
+
+
+class PersonaConfig(BaseModel):
+    """One character = one Discord bot account."""
+    id: str = Field(default_factory=new_persona_id)   # stable key for memories; survives renaming
+    name: str = "新角色"
+    enabled: bool = True                       # started by "start all" / headless mode
+    discord_token: str = ""
+    chat_provider: str = ""                    # "" = use routing.chat
+    allowed_channels: list[int] = Field(default_factory=list)  # "" = use the global channel settings
+    system_prompt: str = (
+        "你是「（角色名字）」。\n"
+        "（這是填寫範本，請把括號裡的內容換成你的角色設定。）\n\n"
+        "外型：（長什麼樣子）\n"
+        "個性：（例如：慵懶、愛吃、嘴硬心軟）\n"
+        "說話方式：（語氣、自稱、語尾，例如：繁體中文、口語、簡短，像在群組聊天）\n"
+        "背景與世界觀：（住在哪裡、和大家是什麼關係）\n"
+        "喜歡／討厭：\n"
+        "禁忌：（不能說的話、不能做的事）\n\n"
+        "絕對不要說自己是 AI 或語言模型。"
+    )
+    trigger_words: list[str] = Field(default_factory=list)  # message containing these also counts as talking to the bot
+    # character lock: keep this character from copying other characters / users ("parroting")
+    locked: bool = True
+    catchphrases: list[str] = Field(default_factory=list)   # this character's own signature words
+    forbidden_words: list[str] = Field(default_factory=list)            # words this character must never say
+    error_reply: str = ""   # what this character says when a reply fails; "" = the shared one on the behaviour page
+
+
+class DiscordConfig(BaseModel):
+    allowed_channels: list[int] = Field(default_factory=list)  # empty = all channels
+    ignored_channels: list[int] = Field(default_factory=list)
+    respond_in_dm: bool = True
+    ignore_bots: bool = True              # ignore bots that are not characters of this app
+    mention_author_on_reply: bool = True
+    allow_character_chat: bool = True     # characters answer each other when mentioned / replied to
+    character_chain_limit: int = 3        # max bot-only messages in a row before characters stop answering each other
+
+
+class InterjectConfig(BaseModel):
+    enabled: bool = True
+    probability: float = 0.08          # chance per eligible message
+    idle_seconds: int = 300            # nobody talked to the bot in this channel for this long
+    cooldown_seconds: int = 600        # min gap between interjections in a channel
+    min_new_messages: int = 5          # messages from others since the bot last spoke in the channel
+    mention_user: bool = False         # ping the user being answered when interjecting
+    let_model_skip: bool = True        # model may answer [SKIP] if it has nothing worth saying
+
+
+class BehaviorConfig(BaseModel):
+    history_limit: int = 30
+    max_reply_chars: int = 1800
+    show_typing: bool = True
+    strip_think: bool = True           # remove <think>...</think> from reasoning models
+    max_images: int = 4
+    image_max_side: int = 1568
+    video_frames: int = 6              # frames taken from a video for models that only see images; 0 = ignore videos
+    max_video_mb: int = 20             # larger videos are not downloaded
+    error_reply: str = "（{name}腦袋打結了…等等再試試）"   # shared fallback; {name} = character name; "" = say nothing
+    extra_instructions: str = ""       # appended to every system prompt
+
+
+class MemoryConfig(BaseModel):
+    enabled: bool = True
+    db_url: str = "sqlite:///fishtank.db"   # any SQLAlchemy URL; a bare path = SQLite file
+    consolidate_time: str = "04:00"   # daily merge of notes + messages into each user's memory (HH:MM, local time)
+    realtime_notes: bool = True       # characters may write notes mid-conversation with the `remember` tool
+    force_traditional: bool = True    # merged memory still in Simplified Chinese -> ask the model to convert it
+    max_note_chars: int = 200
+    max_memory_chars: int = 1500
+    include_others: int = 3            # also inject memories of N other recent speakers
+    batch_messages: int = 200          # messages per merge step; bigger backlogs are merged in several steps
+    update_prompt: str = (
+        "你是 Discord 群組裡角色們（{characters}）共用的記憶整理助手。角色們一直都在線上旁聽大家聊天。\n"
+        "下面是角色們目前對使用者「{user}」的共同記憶筆記，以及要整合進去的新資料：角色們聊天時即時記下的筆記"
+        "（每筆都標了是哪個角色記的），和該使用者這段期間的訊息（含角色們的回覆作為上下文）。\n"
+        "這些訊息來自群組聊天，除非內容明顯是對某個角色說的，否則不要假設該使用者是在跟角色說話。\n"
+        "請整合出更新後的記憶筆記：保留仍然成立的重點，加入新的事實（暱稱、喜好、正在做的事、"
+        "和各個角色的互動與關係、說話風格、重要事件），刪掉過時或矛盾的內容。\n"
+        "約定、承諾、借還東西、只跟某個角色說過的事，一定要寫清楚是跟哪個角色（例如「和某某角色約好週末一起看電影」，要寫出角色的名字），"
+        "不要寫成所有角色共同的事；已經完成或取消的約定要刪掉或註明。\n"
+        "只記錄關於這位使用者的資訊，不要記其他人的隱私細節。用繁體中文條列，總長不超過 {max_chars} 字。"
+        "只輸出筆記本身，不要任何前言。\n\n"
+        "## 目前的記憶\n{memory}\n\n## 新訊息\n{messages}"
+    )
+
+
+class AppConfig(BaseModel):
+    discord: DiscordConfig = Field(default_factory=DiscordConfig)
+    providers: list[ProviderConfig] = Field(default_factory=lambda: [ProviderConfig()])
+    routing: RoutingConfig = Field(default_factory=RoutingConfig)
+    transcription: TranscriptionConfig = Field(default_factory=TranscriptionConfig)
+    web: WebConfig = Field(default_factory=WebConfig)
+    personas: list[PersonaConfig] = Field(default_factory=lambda: [PersonaConfig()])
+    behavior: BehaviorConfig = Field(default_factory=BehaviorConfig)
+    interject: InterjectConfig = Field(default_factory=InterjectConfig)
+    memory: MemoryConfig = Field(default_factory=MemoryConfig)
+    log_level: str = "INFO"
+
+    # ---- helpers -------------------------------------------------------
+    def persona_by_id(self, persona_id: str) -> PersonaConfig | None:
+        for p in self.personas:
+            if p.id == persona_id:
+                return p
+        return None
+
+    def provider(self, name: str) -> ProviderConfig | None:
+        for p in self.providers:
+            if p.name == name:
+                return p
+        return None
+
+    def provider_for(self, role: str, persona: PersonaConfig | None = None) -> ProviderConfig:
+        """role: chat / vision / memory / interject.
+        chat = the character's own model if set, else routing.chat; other roles fall back to that."""
+        chat = (persona.chat_provider if persona and persona.chat_provider else "") or self.routing.chat
+        name = chat if role == "chat" else (getattr(self.routing, role, "") or chat)
+        p = (self.provider(name) or self.provider(chat) or self.provider(self.routing.chat)
+             or (self.providers[0] if self.providers else None))
+        if p is None:
+            raise RuntimeError("沒有設定任何 AI 服務 (providers)")
+        return p
+
+
+def load_config(path: str | Path = DEFAULT_CONFIG_PATH) -> AppConfig:
+    path = Path(path)
+    if not path.exists():
+        cfg = AppConfig()
+        save_config(cfg, path)
+        return cfg
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    return AppConfig.model_validate(_migrate(data))
+
+
+# sha256 of memory prompts that earlier versions shipped as the default; a saved copy that still matches
+# one of these was never edited by the owner, so it is replaced by the current default
+_OLD_DEFAULT_PROMPTS = {
+    "f4847cc83da3fc2826a296f9b57b9c55837f70f7c98059e76a7fb652279c1ba6",   # one memory per character
+    "890cae6b96da9bc2c0310dbada6e4b503f983cd0133ff8c5469ee28c9a189a32",   # shared memory, no promise rule
+    "641bba857c09884e229aa960598afd60e345cd58ce53164ec4c85d05496d48a1",   # promise rule with a 大肥魚 example
+}
+
+
+# error replies earlier versions shipped as the default (they named one character, so every character said it)
+_OLD_DEFAULT_ERROR_REPLIES = {"（大肥魚腦袋打結了…等等再試試，噗嚕）"}
+
+
+def _migrate(data: dict) -> dict:
+    """Upgrade older settings files.
+    * single-bot format: discord.token + active_persona -> token on that persona
+    * an unedited old default memory prompt -> the current default
+    * the old error reply that hard-coded 大肥魚 -> the {name} template
+    """
+    behavior = data.get("behavior") or {}
+    if behavior.get("error_reply") in _OLD_DEFAULT_ERROR_REPLIES:
+        behavior.pop("error_reply")
+    memory = data.get("memory") or {}
+    prompt = memory.get("update_prompt")
+    if isinstance(prompt, str) and hashlib.sha256(prompt.encode()).hexdigest() in _OLD_DEFAULT_PROMPTS:
+        memory.pop("update_prompt")
+    token = (data.get("discord") or {}).pop("token", "") or ""
+    active = data.pop("active_persona", None)
+    personas = data.get("personas") or []
+    if personas and (token or active):
+        target = next((p for p in personas if p.get("name") == active), personas[0])
+        if token and not target.get("discord_token"):
+            target["discord_token"] = token
+        for p in personas:
+            p.setdefault("enabled", p is target)
+    return data
+
+
+def save_config(cfg: AppConfig, path: str | Path = DEFAULT_CONFIG_PATH) -> None:
+    path = Path(path)
+    text = yaml.safe_dump(cfg.model_dump(mode="json"), allow_unicode=True, sort_keys=False, width=1000)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)

@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.pyc
+.idea/
+# 含 token / API key 的設定檔與資料
+config.yaml
+*.yaml.tmp
+*.db
+*.db-wal
+*.db-shm
+fishtank.log*
+# 匯出的使用者記憶（含個人資料）
+記憶匯出_*.json
+記憶匯出_*.md

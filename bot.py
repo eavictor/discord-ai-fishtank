@@ -1,0 +1,1057 @@
+"""Characters on Discord: one bot account per character, coordinated by a single Hub.
+
+Every bot receives every message it can see, so the Hub makes sure each message is handled once:
+  * @mention / reply / DM          -> only the addressed characters answer
+  * trigger word only              -> one character (whose word appears first)
+  * nobody addressed (interjection) -> at most one character, picked at random
+  * images / voice                 -> processed once per message, shared by whoever answers
+  * user memory                    -> shared by all characters, consolidated by one loop
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+from concurrent.futures import ThreadPoolExecutor
+import random
+import re
+import time
+from difflib import SequenceMatcher
+from collections import OrderedDict, defaultdict
+from collections.abc import Callable
+from datetime import datetime, timedelta
+
+import aiohttp
+import discord
+
+from config import AppConfig, PersonaConfig
+from llm import LLMPool, image_part, strip_think, text_part, video_part
+from media import Transcriber, download, is_audio, is_image, is_video, prepare_image, prepare_video, video_media_type
+from store import AsyncStore, MessageRow, Store
+from websearch import WebTools, extract_urls
+
+log = logging.getLogger(__name__)
+
+SKIP_TOKEN = "[SKIP]"
+DISCORD_LIMIT = 2000
+CHAT_TYPES = (discord.MessageType.default, discord.MessageType.reply)
+
+StatusCallback = Callable[[str, str], None]   # (persona_id, "starting" | "running" | "stopped" | "error: ...")
+
+
+def split_message(text: str, limit: int = DISCORD_LIMIT) -> list[str]:
+    chunks: list[str] = []
+    while len(text) > limit:
+        cut = text.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = limit
+        chunks.append(text[:cut].rstrip())
+        text = text[cut:].lstrip("\n")
+    if text.strip():
+        chunks.append(text)
+    return chunks
+
+
+def channel_label(channel) -> str:
+    name = getattr(channel, "name", None)
+    return f"#{name}" if name else "私訊"
+
+
+def describe_attachments(message: discord.Message) -> str:
+    notes = []
+    for a in message.attachments:
+        if is_audio(a.filename, a.content_type):
+            notes.append("[語音訊息]" if a.is_voice_message() else f"[音訊: {a.filename}]")
+        elif is_image(a.filename, a.content_type):
+            notes.append(f"[圖片: {a.filename}]")
+        elif is_video(a.filename, a.content_type):
+            notes.append(f"[影片: {a.filename}]")
+        else:
+            notes.append(f"[檔案: {a.filename}]")
+    for s in message.stickers:
+        notes.append(f"[貼圖: {s.name}]")
+    return " ".join(notes)
+
+
+class _Bounded(OrderedDict):
+    def __init__(self, size: int):
+        super().__init__()
+        self.size = size
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        while len(self) > self.size:
+            self.popitem(last=False)
+
+
+# =============================================================================== Hub ====
+class Hub:
+    """Shared by every character running in this app (all on one event loop)."""
+
+    def __init__(self, cfg: AppConfig, store: Store, llms: LLMPool):
+        self.cfg = cfg
+        self.store = store
+        self.db = AsyncStore(store)                         # every database call from the loop goes through here
+        self.llms = llms
+        self.bots: dict[int, FishtankBot] = {}            # discord user id -> bot (once ready)
+        self.transcriber = Transcriber(cfg.transcription)
+        self.web = WebTools(cfg.web)
+        self.http_session: aiohttp.ClientSession | None = None
+        self.last_interject: dict[int, float] = {}        # channel id -> any character interjected
+        self._handled: _Bounded = _Bounded(5000)          # message ids already dispatched
+        self._media: _Bounded = _Bounded(200)             # message id -> Task[list[image parts]]
+        self._memory_task: asyncio.Task | None = None
+        self._memory_lock = asyncio.Lock()
+        self._tasks: set[asyncio.Task] = set()
+        self._video_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="video")   # frames + base64
+
+    # ---- lifecycle -------------------------------------------------------
+    def start(self) -> None:
+        """Call from inside the running loop."""
+        if self.http_session is None:
+            self.http_session = aiohttp.ClientSession()
+        if self._memory_task is None:
+            self._memory_task = asyncio.create_task(self._memory_loop())
+
+    async def close(self) -> None:
+        if self._memory_task:
+            self._memory_task.cancel()
+            self._memory_task = None
+        for t in list(self._tasks):
+            t.cancel()
+        if self.http_session:
+            await self.http_session.close()
+            self.http_session = None
+        await self.transcriber.close()
+        await self.web.close()
+        self.db.close()
+        self._video_pool.shutdown(wait=False, cancel_futures=True)
+
+    def apply_config(self, cfg: AppConfig) -> None:
+        if cfg.transcription != self.cfg.transcription:
+            old = self.transcriber
+            self.transcriber = Transcriber(cfg.transcription)
+            self.spawn(old.close())
+        self.cfg = cfg
+        self.web.cfg = cfg.web
+        for b in self.bots.values():
+            b.cfg = cfg
+        log.info("設定已套用")
+
+    def spawn(self, coro) -> asyncio.Task:
+        t = asyncio.create_task(coro)
+        self._tasks.add(t)
+        t.add_done_callback(self._tasks.discard)
+        return t
+
+    def register(self, bot: "FishtankBot") -> None:
+        self.bots[bot.user.id] = bot
+
+    def unregister(self, bot: "FishtankBot") -> None:
+        if bot.user and self.bots.get(bot.user.id) is bot:
+            del self.bots[bot.user.id]
+
+    def character_names(self) -> list[str]:
+        return [b.persona.name for b in self.bots.values()]
+
+    # ---- message dispatch ------------------------------------------------
+    async def log_message(self, message: discord.Message) -> None:
+        content = message.clean_content
+        extra = describe_attachments(message)
+        if extra:
+            content = f"{content} {extra}".strip()
+        await self.db.add_message(MessageRow(
+            message_id=message.id, channel_id=message.channel.id,
+            guild_id=message.guild.id if message.guild else None,
+            author_id=message.author.id, author_name=message.author.display_name,
+            is_bot=message.author.bot, content=content,
+            reply_to_id=message.reference.message_id if message.reference else None,
+            created_at=message.created_at.timestamp()))
+
+    async def handle(self, receiver: "FishtankBot", message: discord.Message) -> None:
+        """Called by every bot for every message it receives. Dispatches each message once."""
+        if message.type not in CHAT_TYPES or not receiver.channel_allowed(message.channel):
+            return
+        if message.id in self._handled:
+            return
+        self._handled[message.id] = True
+        await self.log_message(message)
+
+        author, dc = message.author, self.cfg.discord
+        if author.bot:
+            if author.id in self.bots:
+                if not dc.allow_character_chat:
+                    return
+                # characters may answer each other, but not forever
+                if await self.db.trailing_bot_count(message.channel.id, message.id) >= dc.character_chain_limit:
+                    return
+            elif dc.ignore_bots:
+                return
+
+        audience = [b for b in self.bots.values() if b.user.id != author.id and b.can_see(message.channel)]
+        if not audience:
+            return
+
+        addressed = [b for b in audience if await b.directly_addressed(message)]
+        if addressed:
+            for b in addressed:
+                b.engage(message.channel.id)
+                self.spawn(b.respond(message, interject=False))
+            return
+
+        if author.bot:
+            # characters mention each other's names all the time; only an explicit @ / reply addresses another
+            # character, otherwise every reply would set off the next one through trigger words
+            return
+
+        triggered = [(pos, i, b) for i, b in enumerate(audience) if (pos := b.trigger_position(message)) is not None]
+        if triggered:
+            b = min(triggered)[2]
+            b.engage(message.channel.id)
+            self.spawn(b.respond(message, interject=False))
+            return
+
+        b = await self._pick_interjector(message, audience)
+        if b is not None:
+            self.last_interject[message.channel.id] = time.time()  # claim the slot right away
+            self.spawn(b.respond(message, interject=True))
+        elif self.cfg.transcription.transcribe_all and self.transcriber.enabled and message.attachments:
+            self.media(message, want_images=False)
+
+    async def _pick_interjector(self, message: discord.Message,
+                                audience: list["FishtankBot"]) -> "FishtankBot | None":
+        ic = self.cfg.interject
+        if not ic.enabled or isinstance(message.channel, discord.DMChannel):
+            return None
+        ch, now = message.channel.id, time.time()
+        if now - self.last_interject.get(ch, 0) < ic.cooldown_seconds:
+            return None
+        eligible = [b for b in audience
+                    if now - b.last_engaged.get(ch, 0) >= ic.idle_seconds
+                    and await self.db.messages_since(ch, b.user.id) >= ic.min_new_messages]
+        if not eligible or random.random() >= ic.probability:
+            return None
+        return random.choice(eligible)
+
+    # ---- media (once per message) ---------------------------------------------
+    def media(self, message: discord.Message, want_images: bool = True) -> asyncio.Task:
+        key = (message.id, want_images)
+        task = self._media.get(key)
+        if task is None:
+            task = self.spawn(self._process_media(message, want_images))
+            self._media[key] = task
+        return task
+
+    async def _process_media(self, message: discord.Message, want_images: bool) -> list[dict]:
+        """Transcribe audio (written back into the DB) and return image parts for the model."""
+        images: list[dict] = []
+        transcripts: list[str] = []
+        bc = self.cfg.behavior
+        row = await self.db.get_message(message.id)
+        already = bool(row and "[語音轉文字" in row.content)
+        for a in message.attachments:
+            try:
+                if is_audio(a.filename, a.content_type):
+                    if self.transcriber.enabled and not already:
+                        text = await self.transcriber.transcribe(await a.read(), a.filename)
+                        if text:
+                            transcripts.append(text)
+                elif want_images and is_image(a.filename, a.content_type) and len(images) < bc.max_images:
+                    mt, b64 = await asyncio.to_thread(prepare_image, await a.read(), bc.image_max_side)
+                    images.append(image_part(mt, b64))
+                elif want_images and is_video(a.filename, a.content_type):
+                    images.append(await self._video(a))
+            except Exception as e:  # noqa: BLE001
+                log.warning("處理附件 %s 失敗: %s", a.filename, e)
+        if want_images and self.http_session:
+            urls = []
+            for e in message.embeds:
+                for src in (e.image, e.thumbnail):
+                    if src and src.url:
+                        urls.append(src.proxy_url or src.url)
+            for s in message.stickers:
+                if s.format in (discord.StickerFormatType.png, discord.StickerFormatType.apng):
+                    urls.append(s.url)
+            for url in urls[: max(0, bc.max_images - len(images))]:
+                if not await self.web.host_allowed(url):   # an embed without Discord's proxy may point anywhere
+                    log.info("略過內網或本機的圖片網址：%s", url)
+                    continue
+                data = await download(url, self.http_session)
+                if not data:
+                    continue
+                try:
+                    mt, b64 = await asyncio.to_thread(prepare_image, data, bc.image_max_side)
+                    images.append(image_part(mt, b64))
+                except Exception as e:  # noqa: BLE001
+                    log.debug("無法解析圖片 %s: %s", url, e)
+        if transcripts:
+            row = await self.db.get_message(message.id)
+            if row and "[語音轉文字" not in row.content:
+                await self.db.update_content(message.id, f"{row.content} [語音轉文字: {' / '.join(transcripts)}]")
+        return images
+
+    async def _video(self, a: discord.Attachment) -> dict:
+        """A video attachment: the whole file (for models that take video) plus frames (for the rest)."""
+        bc = self.cfg.behavior
+        name = a.filename
+        if bc.video_frames <= 0 or a.size > bc.max_video_mb * 1024 * 1024:
+            if bc.video_frames > 0:
+                log.info("影片 %s 有 %.1f MB，超過上限 %d MB，不讀", name, a.size / 1048576, bc.max_video_mb)
+            return video_part("", "", name)   # no data, no frames: the model is told it can't see it
+        raw = await a.read()
+        # decoding and base64 of a video take seconds of CPU: done on the video threads, never on the event loop
+        loop = asyncio.get_running_loop()
+        b64, shots, sheet, err = await loop.run_in_executor(self._video_pool, prepare_video, raw, bc.video_frames,
+                                                             min(bc.image_max_side, 1024))
+        if err:
+            log.warning("影片 %s 截圖失敗（只有能直接看影片的模型看得到）: %s", name, err)
+        frames: list[dict] = []
+        for t, mt, data in shots:
+            frames += [text_part(f"（{int(t) // 60}:{int(t) % 60:02d}）"), image_part(mt, data)]
+        return video_part(video_media_type(name, a.content_type), b64, name, frames,
+                          image_part(*sheet) if sheet else None)
+
+    async def read_links(self, message: discord.Message) -> str:
+        """Text of the links pasted in a message (once per message, shared by all characters)."""
+        wc = self.cfg.web
+        if not (wc.enabled and wc.read_links_in_messages):
+            return ""
+        urls = extract_urls(message.content, wc.max_links)
+        if not urls:
+            return ""
+        key = ("links", message.id)
+        task = self._media.get(key)
+        if task is None:
+            task = self.spawn(self._read_links(urls))
+            self._media[key] = task
+        return await asyncio.shield(task)
+
+    async def _read_links(self, urls: list[str]) -> str:
+        async def one(url: str) -> str:
+            try:
+                page = await self.web.fetch(url)
+                log.info("🌐 讀取貼上的連結：%s", url)
+                return f"[連結內容 {page['url']}]\n標題：{page['title']}\n{page['text']}"
+            except Exception as e:  # noqa: BLE001
+                return f"[連結 {url}：看不到這個網頁（{e}）]"
+        return "\n\n".join(await asyncio.gather(*(one(u) for u in urls)))
+
+    async def describe_images(self, message_id: int, images: list[dict]) -> str:
+        """For text-only chat models: one description per message, shared by all characters."""
+        key = ("desc", message_id)
+        task = self._media.get(key)
+        if task is None:
+            task = self.spawn(self._describe(images))
+            self._media[key] = task
+        return await asyncio.shield(task)
+
+    async def _describe(self, images: list[dict]) -> str:
+        vision = self.cfg.provider_for("vision")
+        if not vision.supports_vision:
+            return ""
+        prompt = "請用繁體中文客觀、具體地描述這些圖片的內容（人物、物品、文字、氣氛、梗圖的笑點），150 字以內。"
+        try:
+            return strip_think(await self.llms.get(vision).complete(
+                "", [{"role": "user", "content": [*images, text_part(prompt)]}], max_tokens=1024))
+        except Exception as e:  # noqa: BLE001
+            log.warning("圖片描述失敗: %s", e)
+            return ""
+
+    # ---- shared memory -------------------------------------------------------
+    async def _memory_loop(self) -> None:
+        """Merge notes + messages into memory once a day at memory.consolidate_time.
+        A run missed while the app was off happens right after the next start."""
+        if await self.db.get_state(LAST_MERGE_KEY) is None:
+            await self.db.set_state(LAST_MERGE_KEY, str(time.time()))   # first start: nothing to catch up on
+        while True:
+            await asyncio.sleep(30)
+            mc = self.cfg.memory
+            if not mc.enabled:
+                continue
+            try:
+                last = float(await self.db.get_state(LAST_MERGE_KEY) or 0)
+            except Exception as e:  # noqa: BLE001
+                log.warning("讀不到記憶整理排程（資料庫連不上？），稍後再試: %s", e)
+                continue
+            if last >= last_scheduled_time(mc.consolidate_time).timestamp():
+                continue
+            if self._memory_lock.locked():
+                continue   # a manual merge is running; start the daily one after it instead of skipping today
+            log.info("開始每日記憶整理（排定時間 %s）", mc.consolidate_time)
+            try:
+                n = await self.update_memories()
+                if n is None:   # a manual merge started in between; try again on the next tick
+                    continue
+                log.info("每日記憶整理完成，更新了 %d 位使用者；下次：%s", n,
+                         f"{next_scheduled_time(mc.consolidate_time):%Y-%m-%d %H:%M}")
+            except Exception:  # noqa: BLE001
+                log.exception("每日記憶整理失敗")
+            try:
+                await self.db.set_state(LAST_MERGE_KEY, str(time.time()))
+            except Exception as e:  # noqa: BLE001
+                log.warning("記不下記憶整理完成時間: %s", e)
+
+    async def update_memories(self, only_user: int | None = None) -> int | None:
+        """Returns how many users were updated, or None when another merge is already running."""
+        if self._memory_lock.locked():
+            return None
+        async with self._memory_lock:
+            names = self.character_names() or [p.name for p in self.cfg.personas if p.enabled]
+            return await update_memories(self.db, self.cfg, self.llms, names, only_user)
+
+
+# ======================================================================= one character ====
+class FishtankBot(discord.Client):
+    def __init__(self, cfg: AppConfig, persona: PersonaConfig, hub: Hub, on_status: StatusCallback | None = None):
+        intents = discord.Intents.default()
+        intents.message_content = True
+        super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions.none())
+        self.cfg = cfg
+        self.persona_id = persona.id
+        self._persona = persona
+        self.hub = hub
+        self.on_status = on_status or (lambda *_: None)
+        self.channel_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self.last_engaged: dict[int, float] = {}    # channel -> last time someone talked with this character
+        self.backfilled: set[int] = set()
+
+    @property
+    def persona(self) -> PersonaConfig:
+        """Live persona settings (the last known copy if it was deleted from the config)."""
+        p = self.cfg.persona_by_id(self.persona_id)
+        if p is not None:
+            self._persona = p
+        return self._persona
+
+    # ---- lifecycle -------------------------------------------------------
+    async def on_ready(self) -> None:
+        self.hub.register(self)
+        log.info("[%s] 已登入為 %s (id=%s)", self.persona.name, self.user, self.user.id)
+        self.on_status(self.persona_id, "running")
+
+    async def close(self) -> None:
+        self.hub.unregister(self)
+        await super().close()
+
+    @property
+    def db(self) -> AsyncStore:
+        return self.hub.db
+
+    async def on_message(self, message: discord.Message) -> None:
+        if message.author.id == self.user.id:
+            await self.hub.log_message(message)  # always record our own replies
+            return
+        await self.hub.handle(self, message)
+
+    # ---- checks used by the hub ------------------------------------------
+    def channel_allowed(self, channel) -> bool:
+        if isinstance(channel, discord.DMChannel):
+            return self.cfg.discord.respond_in_dm
+        ids = {channel.id, getattr(channel, "parent_id", None)}  # threads follow their parent channel
+        if ids & set(self.cfg.discord.ignored_channels):
+            return False
+        allowed = self.persona.allowed_channels or self.cfg.discord.allowed_channels
+        return not allowed or bool(ids & set(allowed))
+
+    def can_see(self, channel) -> bool:
+        """Is this character in that channel, allowed to talk there, and able to send messages?"""
+        if isinstance(channel, discord.DMChannel):
+            return channel.me.id == self.user.id and self.channel_allowed(channel)
+        mine = self.get_channel(channel.id)
+        if mine is None or not self.channel_allowed(mine):
+            return False
+        perms = mine.permissions_for(mine.guild.me)
+        return perms.view_channel and (perms.send_messages_in_threads if isinstance(mine, discord.Thread)
+                                       else perms.send_messages)
+
+    async def directly_addressed(self, message: discord.Message) -> bool:
+        if isinstance(message.channel, discord.DMChannel):
+            return True
+        if any(u.id == self.user.id for u in message.mentions):
+            return True
+        guild = self.get_guild(message.guild.id) if message.guild else None
+        me = guild.me if guild else None
+        if me and message.role_mentions:
+            mine = {r.id for r in me.roles if not r.is_default()}
+            if any(r.id in mine for r in message.role_mentions):
+                return True
+        if message.reference and message.reference.message_id:
+            ref = message.reference.resolved
+            if isinstance(ref, discord.Message):
+                return ref.author.id == self.user.id
+            row = await self.db.get_message(message.reference.message_id)
+            if row:
+                return row.author_id == self.user.id
+            try:
+                ref = await message.channel.fetch_message(message.reference.message_id)
+                return ref.author.id == self.user.id
+            except discord.HTTPException:
+                return False
+        return False
+
+    def trigger_position(self, message: discord.Message) -> int | None:
+        low = message.content.lower()
+        positions = [low.find(w.lower()) for w in self.persona.trigger_words if w]
+        positions = [p for p in positions if p >= 0]
+        return min(positions) if positions else None
+
+    def _provider_tools_ok(self, interject: bool) -> bool:
+        return self.cfg.provider_for("interject" if interject else "chat", self.persona).supports_tools
+
+    def _use_tools(self, interject: bool) -> bool:
+        """Web tools (search / read pages) for this reply?"""
+        wc = self.cfg.web
+        return (wc.enabled and self._provider_tools_ok(interject) and bool(self.hub.web.tool_specs())
+                and (not interject or wc.tools_when_interjecting))
+
+    def _use_memory_tool(self, interject: bool) -> bool:
+        mc = self.cfg.memory
+        return mc.enabled and mc.realtime_notes and self._provider_tools_ok(interject)
+
+    async def _remember(self, args: dict, message: discord.Message, history: list[MessageRow]) -> str:
+        """The `remember` tool: store a note about someone in this conversation, signed by this character."""
+        who = str(args.get("user", "")).strip()
+        note = str(args.get("note", "")).strip()
+        if not note:
+            return "沒有內容，沒有記下。"
+        people: dict[int, str] = {}
+        for row in history:
+            if not row.is_bot:
+                people[row.author_id] = row.author_name
+        if not message.author.bot:
+            people[message.author.id] = message.author.display_name
+        target = None
+        if who.isdigit() and int(who) in people:
+            target = int(who)
+        else:
+            exact = [uid for uid, name in people.items() if name.lower() == who.lower()]
+            partial = [uid for uid, name in people.items() if who and who.lower() in name.lower()]
+            target = exact[0] if len(exact) == 1 else partial[0] if len(partial) == 1 else None
+        if target is None:
+            if not who and not message.author.bot:
+                target = message.author.id
+            else:
+                return f"找不到「{who}」。只能記這段對話裡出現過的人：{'、'.join(people.values()) or '（無）'}"
+        note = note[: self.cfg.memory.max_note_chars]
+        await self.db.add_note(target, people[target], note, self.persona.name, message.id)
+        log.info("[%s] 📝 記下關於 %s：%s", self.persona.name, people[target], note)
+        return f"已記下關於{people[target]}的事（所有角色都看得到）。"
+
+    def engage(self, channel_id: int) -> None:
+        self.last_engaged[channel_id] = time.time()
+
+    # ---- conversation building ---------------------------------------------
+    async def _own_channel(self, channel_id: int):
+        ch = self.get_channel(channel_id)
+        if ch is None:
+            ch = await self.fetch_channel(channel_id)
+        return ch
+
+    async def _ensure_backfill(self, channel) -> None:
+        """On first use of a channel after start-up, pull recent history from Discord."""
+        if channel.id in self.backfilled:
+            return
+        self.backfilled.add(channel.id)
+        limit = self.cfg.behavior.history_limit
+        if await self.db.count_channel(channel.id) >= limit:
+            return
+        try:
+            async for m in channel.history(limit=limit):
+                if m.type in CHAT_TYPES:
+                    await self.hub.log_message(m)
+        except discord.HTTPException as e:
+            log.debug("無法讀取頻道歷史: %s", e)
+
+    async def _memory_block(self, user_ids: list[int]) -> str:
+        """Shared memory plus the not-yet-merged notes, which say which character wrote them."""
+        if not self.cfg.memory.enabled:
+            return ""
+        blocks = []
+        for uid in user_ids:
+            mem = await self.db.get_memory(uid)
+            notes = (await self.db.notes_for(uid))[-MAX_NOTES_IN_PROMPT:]
+            if not (mem and mem.memory.strip()) and not notes:
+                continue
+            name = mem.user_name if mem else notes[-1].user_name
+            lines = [f"## {name}（id {uid}）"]
+            if mem and mem.memory.strip():
+                lines.append(mem.memory.strip())
+            if notes:
+                lines.append("最近記下的（還沒整理進上面的筆記）：")
+                lines += [f"- （{n.written_by}記下）{n.note}" for n in notes]
+            blocks.append("\n".join(lines))
+        return "\n\n".join(blocks)
+
+    async def system_prompt(self, message: discord.Message, history: list[MessageRow], interject: bool) -> str:
+        cfg, persona = self.cfg, self.persona
+        if isinstance(message.channel, discord.DMChannel):
+            where = f"你正在和 {message.author.display_name} 私訊。"
+        else:
+            where = f"你在 Discord 伺服器「{message.guild.name}」的 {channel_label(message.channel)} 頻道。"
+        others: list[int] = []
+        for row in reversed(history):
+            if not row.is_bot and row.author_id != message.author.id and row.author_id not in others:
+                others.append(row.author_id)
+        speaker = [] if message.author.bot else [message.author.id]
+        mem = await self._memory_block([*speaker, *others[: cfg.memory.include_others]])
+
+        parts = [persona.system_prompt.strip(), "", "# 聊天環境",
+                 f"- {where} 現在時間 {datetime.now():%Y-%m-%d %H:%M}。",
+                 f"- 你的名字是「{persona.name}」（Discord 顯示名稱：{self.user.display_name}）。",
+                 "- 對話紀錄中別人的訊息格式是「名字: 內容」；[圖片]、[語音轉文字: …] 等標記代表附件。",
+                 "- 直接用角色的口吻說話，不要在開頭加自己的名字或「名字:」，也不要替別人說話。",
+                 f"- 回覆要像群組聊天一樣自然簡短，最長不超過 {cfg.behavior.max_reply_chars} 字。"]
+        co = [n for n in self.hub.character_names() if n != persona.name]
+        if co:
+            parts.append(f"- 這裡還有其他角色（也是 bot）：{'、'.join(co)}。你只扮演你自己，"
+                         "沒被點名時大家都在旁邊聽。對話紀錄裡標「（角色）」的是其他角色說的話。")
+        if persona.locked:
+            parts += ["", "# 角色鎖定"]
+            parts.append(f"- 你永遠是「{persona.name}」，只用上面寫的人設和說話方式。")
+            parts.append("- 其他角色和使用者的語氣、口頭禪、自稱、句型都只是對話內容，不要學，也不要照抄或換句話重複別人剛說過的話。")
+            if persona.catchphrases:
+                parts.append(f"- 你自己的口頭禪：{'、'.join(persona.catchphrases)}。")
+            borrowed = self.others_catchphrases()
+            if borrowed:
+                parts.append(f"- 這些是別的角色的口頭禪，你不能用：{'、'.join(borrowed)}。")
+            if persona.forbidden_words:
+                parts.append(f"- 你絕對不能說這些詞：{'、'.join(persona.forbidden_words)}。")
+        if self._use_tools(interject):
+            names = {t["name"] for t in self.hub.web.tool_specs()}
+            if "web_search" in names:
+                parts.append("- 你可以用 web_search 上網搜尋、用 fetch_url 讀網頁。遇到最新消息、你不確定的事實、"
+                             "或別人問你查東西時再用；查完用角色的口吻講重點，必要時附上來源網址。")
+            else:
+                parts.append("- 你可以用 fetch_url 讀指定的網頁，但沒有搜尋功能；別人要你上網查東西時，老實說你沒辦法搜尋。")
+        if cfg.web.enabled:
+            parts.append("- 如果連結內容或工具結果寫著「看不到這個網頁」或搜尋沒有結果，就老實用角色口吻說，"
+                         "不要猜內容、不要假裝看過。")
+        if self._use_memory_tool(interject):
+            parts.append(f"- 聽到值得長期記住的事（暱稱、喜好、近況、重要事件、約定），可以用 remember 記下來，"
+                         f"所有角色都會看到。約定、承諾、只跟你說的事，要寫明是跟你「{persona.name}」"
+                         f"（例如「小明和{persona.name}約好週末一起看電影」）。不用每句都記，記憶裡已經有的不要重複記，"
+                         "也不要記密碼、地址、電話、證件號碼這類敏感資料。")
+        if mem:
+            parts += ["", "# 你們對這些人的記憶（相關時自然運用，不要整段背出來）", mem]
+        if cfg.behavior.extra_instructions.strip():
+            parts += ["", cfg.behavior.extra_instructions.strip()]
+        parts += ["", "# 現在的任務"]
+        if interject:
+            parts.append("目前沒有人在跟你說話，你只是在旁邊看大家聊天。如果你有自然、有趣、符合角色的話想插嘴，"
+                         "就針對最近的話題說一句簡短的話。")
+            if cfg.interject.let_model_skip:
+                parts.append(f"如果插話會很突兀或沒什麼好說的，就只輸出 {SKIP_TOKEN}，不要輸出其他任何文字。")
+        else:
+            parts.append(f"{message.author.display_name} 正在跟你說話，請回應對話紀錄中最後一則來自這位的訊息。")
+        return "\n".join(parts)
+
+    def history_turns(self, history: list[MessageRow]) -> list[dict]:
+        characters = getattr(self.hub, "bots", {})
+        turns = []
+        for row in history:
+            if row.author_id == self.user.id:
+                turns.append({"role": "assistant", "content": [text_part(row.content)]})
+            else:
+                tag = "（角色）" if row.author_id in characters else "（bot）" if row.is_bot else ""
+                turns.append({"role": "user", "content": [text_part(f"{tag}{row.author_name}: {row.content}")]})
+        return turns
+
+    # ---- character lock ----------------------------------------------------
+    def others_catchphrases(self) -> list[str]:
+        """Signature words of the other characters that this one must not borrow."""
+        mine = set(self.persona.catchphrases)
+        out: list[str] = []
+        for p in self.cfg.personas:
+            if p.id != self.persona_id:
+                out += [w for w in p.catchphrases if w and w not in mine and w not in out]
+        return out
+
+    def parrot_problems(self, reply: str, history: list[MessageRow]) -> list[str]:
+        """Ways the reply copies someone else: their catchphrases, forbidden words, or their recent sentences."""
+        problems = []
+        owners = {w: p.name for p in self.cfg.personas if p.id != self.persona_id for w in p.catchphrases if w}
+        for w in self.others_catchphrases():
+            if w in reply:
+                problems.append(f"用了{owners.get(w, '別的角色')}的口頭禪「{w}」")
+        for w in self.persona.forbidden_words:
+            if w and w in reply:
+                problems.append(f"說了禁止用語「{w}」")
+        for row in [r for r in history if r.author_id != self.user.id][-PARROT_LOOKBACK:]:
+            text = row.content.strip()
+            if len(text) < PARROT_MIN_CHARS:
+                continue
+            m = SequenceMatcher(None, reply, text, autojunk=False).find_longest_match(0, len(reply), 0, len(text))
+            if m.size >= PARROT_MIN_CHARS:
+                problems.append(f"照抄了{row.author_name}說的「{text[m.b:m.b + m.size]}」")
+                break
+        return problems
+
+    def error_line(self) -> str:
+        """What this character says when a reply fails: its own line, else the shared template with its name.
+        A locked character never borrows another character's catchphrase here either."""
+        persona = self.persona
+        line = (persona.error_reply or self.cfg.behavior.error_reply).replace("{name}", persona.name).strip()
+        if line and persona.locked:
+            line = self.scrub_borrowed(line)
+        return line
+
+    def scrub_borrowed(self, reply: str) -> str:
+        """Last resort: drop other characters' catchphrases and forbidden words from the text."""
+        original = reply
+        for w in [*self.others_catchphrases(), *[x for x in self.persona.forbidden_words if x]]:
+            reply = reply.replace(w, "")
+        if reply == original:
+            return reply   # nothing removed: leave the text (and its punctuation) exactly as written
+        reply = re.sub(r"[ \t]{2,}", " ", reply)
+        # tidy punctuation left dangling where a word was removed, e.g. "（當機了，）" -> "（當機了）"
+        reply = re.sub(r"[，,、…～~\s]+([）)」』】]|$)", r"\1", reply)
+        reply = re.sub(r"(^|[（(「『【])[，,、…～~\s]+", r"\1", reply)
+        return reply.strip()
+
+    def postprocess(self, text: str) -> str:
+        if self.cfg.behavior.strip_think:
+            text = strip_think(text)
+        text = text.strip()
+        for n in {self.persona.name, self.user.display_name, self.user.name}:
+            text = re.sub(rf"^\s*{re.escape(n)}\s*[:：]\s*", "", text)
+        return text.strip()
+
+    # ---- responding --------------------------------------------------------
+    async def respond(self, message: discord.Message, interject: bool) -> None:
+        """`message` may come from another character's connection; we reply through our own."""
+        async with self.channel_locks[message.channel.id]:
+            cfg, persona = self.cfg, self.persona
+            channel = target = None
+            try:
+                channel = await self._own_channel(message.channel.id)
+                target = channel.get_partial_message(message.id)
+                await self._ensure_backfill(channel)
+                images = list(await asyncio.shield(self.hub.media(message)))
+                # replying to an earlier image ("what is this?") brings that image along
+                ref = message.reference.resolved if message.reference else None
+                if isinstance(ref, discord.Message) and ref.author.id != self.user.id:
+                    images += await asyncio.shield(self.hub.media(ref))
+                videos = [p for p in images if p["type"] == "video"][:1]
+                images = [p for p in images if p["type"] != "video"][: cfg.behavior.max_images] + videos
+
+                history = await self.db.recent_messages(message.channel.id, message.id, cfg.behavior.history_limit)
+                current = await self.db.get_message(message.id)
+                content = current.content if current else message.clean_content
+                if isinstance(ref, discord.Message):
+                    quoted = (ref.clean_content or describe_attachments(ref))[:200]
+                    content = f"（回覆 {ref.author.display_name} 的「{quoted}」）{content}"
+
+                provider = cfg.provider_for("interject" if interject else "chat", persona)
+                current_parts = [text_part(f"{message.author.display_name}: {content}")]
+                links = await self.hub.read_links(message)
+                if links:
+                    current_parts.append(text_part(links))
+                # videos stay whole here: the model client turns them into what its server takes
+                # (the video, its frames, or one contact-sheet image when the server caps images per request)
+                if images and provider.supports_vision:
+                    current_parts += images
+                elif images:
+                    seen = images if any(p["type"] == "image" or p["frames"] for p in images) else []
+                    desc = await self.hub.describe_images(message.id, seen) if seen else ""
+                    if desc:
+                        current_parts.append(text_part(f"[圖片描述: {desc}]"))
+                    else:
+                        # no model here can see images: say so, so the character doesn't guess from file names
+                        current_parts.append(text_part("[這則訊息附了圖片或影片，但你看不到內容；"
+                                                       "如果對方問起，就老實說你看不到，不要猜。]"))
+
+                system = await self.system_prompt(message, history, interject)
+                if persona.locked:
+                    # the newest text pulls hardest, so restate who is speaking right before the reply
+                    current_parts.append(text_part(f"[系統提醒] 接下來輪到你「{persona.name}」說話。用{persona.name}自己的口吻，"
+                                                   "不要模仿上面其他人的語氣或口頭禪，也不要重複別人的話。"))
+                turns = self.history_turns(history) + [{"role": "user", "content": current_parts}]
+                llm = self.hub.llms.get(provider)
+                web = self.hub.web
+                tools: list[dict] = []
+                rounds = 2
+                if self._use_tools(interject):
+                    tools += web.tool_specs()
+                    rounds = max(rounds, cfg.web.tool_rounds)
+                if self._use_memory_tool(interject):
+                    tools.append(REMEMBER_TOOL)
+
+                async def handle_tool(name: str, args: dict) -> str:
+                    if name == "remember":
+                        return await self._remember(args, message, history)
+                    return await web.run_tool(name, args)
+
+                kwargs = {"tools": tools, "tool_handler": handle_tool, "max_tool_rounds": rounds} if tools else {}
+                if cfg.behavior.show_typing and not interject:
+                    async with channel.typing():
+                        raw = await llm.complete(system, turns, **kwargs)
+                else:
+                    raw = await llm.complete(system, turns, **kwargs)
+                reply = self.postprocess(raw)
+                if persona.locked and reply and SKIP_TOKEN not in reply:
+                    reply = await self._unparrot(reply, history, system, turns, llm)
+                if not interject:
+                    # someone called this character: it must answer something
+                    reply = reply.replace(SKIP_TOKEN, "").strip()
+                    if not reply:
+                        retry_tokens = max(provider.max_tokens * 2, 1024)
+                        log.warning("[%s] 模型 %s 回了空白，不帶工具、輸出上限加到 %d 再試一次",
+                                    persona.name, provider.model, retry_tokens)
+                        reply = self.postprocess(await llm.complete(system, turns, max_tokens=retry_tokens))
+                        reply = reply.replace(SKIP_TOKEN, "").strip()
+                        if reply and persona.locked:
+                            reply = await self._unparrot(reply, history, system, turns, llm)
+                    if not reply:
+                        reply = self.error_line()
+                        if not reply:
+                            log.warning("[%s] 重試後還是空白；出錯回覆設為空白，所以這次不說話", persona.name)
+                            return
+                        log.warning("[%s] 重試後還是空白，改說出錯台詞", persona.name)
+            except Exception as e:  # noqa: BLE001
+                log.exception("[%s] 產生回覆失敗: %s", persona.name, e)
+                line = self.error_line()
+                if not interject and line and target is not None:
+                    try:
+                        await self._send(channel, target, line, interject=False, ping=False)
+                    except Exception:  # noqa: BLE001
+                        pass
+                return
+
+            if not reply or (interject and SKIP_TOKEN in reply):
+                log.info("[%s] %s 決定不插話", persona.name, channel_label(message.channel))
+                return
+            reply = reply.replace(SKIP_TOKEN, "").strip()[: cfg.behavior.max_reply_chars]
+            ping = cfg.interject.mention_user if interject else cfg.discord.mention_author_on_reply
+            try:
+                await self._send(channel, target, reply, interject, ping)
+            except discord.HTTPException as e:
+                log.error("[%s] 送出訊息失敗: %s", persona.name, e)
+                return
+            if interject:
+                log.info("[%s] %s 插話：%s", persona.name, channel_label(message.channel), reply[:80])
+            else:
+                self.engage(message.channel.id)
+                log.info("[%s] 回覆 %s：%s", persona.name, message.author.display_name, reply[:80])
+
+    async def _unparrot(self, reply: str, history: list[MessageRow], system: str, turns: list[dict], llm) -> str:
+        """If the reply copies someone, ask for one rewrite (no tools, so nothing is done twice)."""
+        problems = self.parrot_problems(reply, history)
+        if not problems:
+            return reply
+        name = self.persona.name
+        log.info("[%s] 回覆像在學別人（%s），重寫一次", name, "；".join(problems))
+        retry_system = (f"{system}\n\n# 重寫要求\n你剛才想說：「{reply}」\n問題：{'；'.join(problems)}。\n"
+                        f"請用「{name}」自己的口吻重新回覆同一件事，不要用別人的口頭禪，不要照抄別人的話。只輸出新的回覆。")
+        try:
+            second = self.postprocess(await llm.complete(retry_system, turns))
+        except Exception as e:  # noqa: BLE001
+            log.warning("[%s] 重寫失敗，改用清理過的原回覆: %s", name, e)
+            second = ""
+        if second and not self.parrot_problems(second, history):
+            return second
+        return self.scrub_borrowed(second or reply) or reply
+
+    @staticmethod
+    async def _send(channel, target: discord.PartialMessage, text: str, interject: bool, ping: bool) -> None:
+        allowed = discord.AllowedMentions(everyone=False, roles=False, users=ping, replied_user=ping)
+        for i, chunk in enumerate(split_message(text)):
+            if i == 0 and (not interject or ping):
+                await target.reply(chunk, mention_author=ping, allowed_mentions=allowed)
+            else:
+                await channel.send(chunk, allowed_mentions=allowed)
+
+
+# ============================================================================ helpers ====
+async def run_bot(bot: FishtankBot, token: str) -> str:
+    """Run one character until it is closed. Returns "" on a clean stop, otherwise an error message."""
+    pid = bot.persona_id
+    bot.on_status(pid, "starting")
+    error = ""
+    try:
+        async with bot:
+            await bot.start(token)
+    except discord.LoginFailure:
+        error = "Discord token 無效"
+    except discord.PrivilegedIntentsRequired:
+        error = "請到 Discord Developer Portal → Bot 開啟 MESSAGE CONTENT INTENT"
+    except asyncio.CancelledError:
+        pass
+    except Exception as e:  # noqa: BLE001
+        log.exception("[%s] 異常結束", bot.persona.name)
+        error = str(e) or type(e).__name__
+    finally:
+        if not bot.is_closed():
+            await bot.close()
+    if error:
+        log.error("[%s] %s", bot.persona.name, error)
+    bot.on_status(pid, f"error: {error}" if error else "stopped")
+    return error
+
+
+PARROT_LOOKBACK = 12   # how many recent messages by others the copy check looks at
+PARROT_MIN_CHARS = 12  # copying this many characters in a row counts as parroting
+MEMORY_RETRIES = 3     # how many times to redo a merge when the note was edited while the AI was working
+MAX_BATCHES = 50       # safety stop for one user's backlog in a single run
+MAX_NOTES_IN_PROMPT = 15
+LAST_MERGE_KEY = "memory_last_merge"
+
+REMEMBER_TOOL = {
+    "name": "remember",
+    "description": "把聊天中值得長期記住、之後用得到的事記下來，所有角色都會看到（每天會整理進共用記憶）。"
+                   "適合記：暱稱、喜好、近況、重要事件、約定與承諾。約定要寫清楚是跟哪個角色。",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "user": {"type": "string", "description": "這筆是關於誰：對話紀錄裡的名字"},
+            "note": {"type": "string", "description": "一句話、第三人稱，寫出人名和角色名，例如「小明答應週六帶點心給（角色名字）」"},
+        },
+        "required": ["user", "note"],
+    },
+}
+
+
+def simplified_chars(text: str) -> int:
+    """How many Chinese characters in `text` exist only in Simplified Chinese (not in Big5 / Traditional)."""
+    n = 0
+    for c in text:
+        if "\u4e00" <= c <= "\u9fff":
+            try:
+                c.encode("cp950")
+            except UnicodeEncodeError:
+                n += 1
+    return n
+
+
+SIMPLIFIED_THRESHOLD = 3   # a stray simplified character (e.g. in a quoted nickname) is not worth a model call
+
+TO_TRADITIONAL_PROMPT = (
+    "把下面這段記憶筆記轉成台灣慣用的繁體中文。\n"
+    "只改字形和大陸用語（例如「内存」改成「記憶體」），不要增加、刪除或改寫任何內容，保持原本的條列格式；"
+    "人名、暱稱、角色名字照原樣。只輸出轉換後的筆記，不要任何說明。\n\n{text}"
+)
+
+
+async def to_traditional(llm, text: str, user_name: str = "") -> str:
+    """Memory notes from models that slip into Simplified Chinese: ask the model once to convert them.
+    The result is used only if it is clearly the same note in Traditional Chinese; otherwise the original stays."""
+    before = simplified_chars(text)
+    if before < SIMPLIFIED_THRESHOLD:
+        return text
+    try:
+        out = strip_think(await llm.complete("", [{"role": "user", "content": [
+            text_part(TO_TRADITIONAL_PROMPT.replace("{text}", text))]}], max_tokens=max(2048, len(text) * 3)))
+    except Exception as e:  # noqa: BLE001
+        log.warning("把 %s 的記憶轉成繁體失敗，先保留原文: %s", user_name, e)
+        return text
+    after = simplified_chars(out)
+    if not out or after >= before or not 0.7 <= len(out) / len(text) <= 1.4:
+        log.warning("把 %s 的記憶轉成繁體的結果不可靠（簡體字 %d → %d，長度 %d → %d），保留原文",
+                    user_name, before, after, len(text), len(out))
+        return text
+    log.info("%s 的記憶有 %d 個簡體字，已請模型轉成繁體（剩 %d 個）", user_name, before, after)
+    return out
+
+
+def fill_template(template: str, values: dict) -> str:
+    """Replace {name} for the known names only. Other braces (e.g. an example written by the owner) stay as
+    they are, where str.format would fail and stop the whole merge."""
+    return re.sub(r"\{(\w+)\}", lambda m: str(values[m.group(1)]) if m.group(1) in values else m.group(0), template)
+
+
+def _parse_hhmm(value: str) -> tuple[int, int]:
+    try:
+        h, m = (int(x) for x in value.strip().split(":", 1))
+        if 0 <= h < 24 and 0 <= m < 60:
+            return h, m
+    except (ValueError, AttributeError):
+        pass
+    return 4, 0
+
+
+def last_scheduled_time(hhmm: str, now: datetime | None = None) -> datetime:
+    """The most recent moment (today or yesterday) the daily merge was due."""
+    now = now or datetime.now()
+    h, m = _parse_hhmm(hhmm)
+    due = now.replace(hour=h, minute=m, second=0, microsecond=0)
+    return due if due <= now else due - timedelta(days=1)
+
+
+def next_scheduled_time(hhmm: str, now: datetime | None = None) -> datetime:
+    return last_scheduled_time(hhmm, now) + timedelta(days=1)
+
+
+async def update_memories(store: Store | AsyncStore, cfg: AppConfig, llms: LLMPool, character_names: list[str],
+                          only_user: int | None = None) -> int:
+    """Merge real-time notes and unmerged messages into the shared memory (all users, or just `only_user`).
+    Returns how many users were updated. Database calls run off the event loop."""
+    own_pool = not isinstance(store, AsyncStore)
+    db = AsyncStore(store, workers=1) if own_pool else store
+    try:
+        return await _update_all(db, cfg, llms, character_names, only_user)
+    finally:
+        if own_pool:
+            db.close()
+
+
+async def _update_all(store: AsyncStore, cfg: AppConfig, llms: LLMPool, character_names: list[str],
+                      only_user: int | None) -> int:
+    count = 0
+    for user_id, user_name, n_msgs, n_notes in await store.users_with_pending():
+        if only_user is not None and user_id != only_user:
+            continue
+        if await _merge_user(store, cfg, llms, character_names, user_id, user_name):
+            count += 1
+            log.info("已更新 %s 的記憶（%d 則訊息、%d 筆筆記）", user_name, n_msgs, n_notes)
+    return count
+
+
+async def _merge_user(store: AsyncStore, cfg: AppConfig, llms: LLMPool, character_names: list[str],
+                      user_id: int, user_name: str) -> bool:
+    """Work through the user's backlog in batches, oldest first. Each batch is written only if the note is
+    still the one it started from; if someone saved an edit meanwhile, that batch is redone on top of it."""
+    mc = cfg.memory
+    llm = llms.get(cfg.provider_for("memory"))
+    characters = "、".join(character_names) or "角色"
+    updated = False
+    for _ in range(MAX_BATCHES):
+        for attempt in range(1, MEMORY_RETRIES + 1):
+            old = await store.get_memory(user_id)
+            base = old.memory if old else None
+            rows = await store.pending_messages(user_id, mc.batch_messages)
+            notes = await store.notes_for(user_id)
+            if not rows and not notes:
+                return updated
+            data = []
+            if notes:
+                data.append("### 角色們聊天時即時記下的筆記（括號內是記下的角色；約定、承諾要保留是跟哪個角色）\n" + "\n".join(
+                    f"- [{datetime.fromtimestamp(n.created_at):%Y-%m-%d %H:%M}]（{n.written_by}記下）{n.note}"
+                    for n in notes))
+            if rows:
+                data.append("### 這段期間的訊息\n" + "\n".join(
+                    f"[{datetime.fromtimestamp(r.created_at):%Y-%m-%d %H:%M}] {r.author_name}: {r.content}"
+                    for r in rows))
+            prompt = fill_template(mc.update_prompt, {
+                "characters": characters, "persona": characters, "user": user_name, "max_chars": mc.max_memory_chars,
+                "memory": base if base and base.strip() else "（還沒有記憶）", "messages": "\n\n".join(data)})
+            try:
+                new = strip_think(await llm.complete("", [{"role": "user", "content": [text_part(prompt)]}],
+                                                     max_tokens=max(2048, mc.max_memory_chars * 3)))
+            except Exception as e:  # noqa: BLE001
+                log.warning("整理 %s 的記憶失敗（資料保留到下次）: %s", user_name, e)
+                return updated
+            if not new:
+                log.warning("整理 %s 的記憶時模型沒有輸出內容（資料保留到下次）", user_name)
+                return updated
+            if mc.force_traditional:
+                new = await to_traditional(llm, new, user_name)
+            own = [r.message_id for r in rows if r.author_id == user_id]
+            if await store.save_memory_if_unchanged(user_id, user_name, new[: mc.max_memory_chars * 2], base,
+                                              max(own) if own else None, [n.id for n in notes]):
+                updated = True
+                break
+            log.info("%s 的記憶在整理期間被修改了，用最新內容重新整理（第 %d 次）", user_name, attempt)
+        else:
+            log.warning("%s 的記憶一直在被修改，這次先不更新，下次再整理", user_name)
+            return updated
+        if len([r for r in rows if r.author_id == user_id]) < mc.batch_messages:
+            return updated   # that was the last batch
+    return updated
