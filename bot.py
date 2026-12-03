@@ -14,6 +14,7 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 import random
 import re
+import sys
 import time
 from difflib import SequenceMatcher
 from collections import OrderedDict, defaultdict
@@ -23,9 +24,11 @@ from datetime import datetime, timedelta
 import aiohttp
 import discord
 
+import emojis
 from config import AppConfig, PersonaConfig
 from llm import LLMPool, image_part, strip_think, text_part, video_part
-from media import Transcriber, download, is_audio, is_image, is_video, prepare_image, prepare_video, video_media_type
+from media import (Transcriber, download, is_audio, is_image, is_video, numbered_sheet, prepare_image, prepare_video,
+                   video_media_type)
 from store import AsyncStore, MessageRow, Store
 from websearch import WebTools, extract_urls
 
@@ -103,10 +106,15 @@ class Hub:
         self._memory_lock = asyncio.Lock()
         self._tasks: set[asyncio.Task] = set()
         self._video_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="video")   # frames + base64
+        self._emoji_notes: dict[int, str] = {}            # custom emoji id -> what its picture shows
+        self._emoji_bad: set[int] = set()                 # emoji whose picture couldn't be downloaded
+        self._emoji_lock = asyncio.Lock()
+        self._emoji_retry_at = 0.0                        # vision model failed: don't ask again before this
 
     # ---- lifecycle -------------------------------------------------------
     def start(self) -> None:
         """Call from inside the running loop."""
+        quiet_closed_sockets(asyncio.get_running_loop())
         if self.http_session is None:
             self.http_session = aiohttp.ClientSession()
         if self._memory_task is None:
@@ -155,7 +163,7 @@ class Hub:
 
     # ---- message dispatch ------------------------------------------------
     async def log_message(self, message: discord.Message) -> None:
-        content = message.clean_content
+        content = emojis.readable(message.clean_content)
         extra = describe_attachments(message)
         if extra:
             content = f"{content} {extra}".strip()
@@ -356,6 +364,79 @@ class Hub:
             log.warning("圖片描述失敗: %s", e)
             return ""
 
+    # ---- server emoji ----------------------------------------------------------
+    def cached_emoji_notes(self, ids) -> dict[int, str]:
+        return {i: self._emoji_notes[i] for i in ids if i in self._emoji_notes}
+
+    async def emoji_notes(self, items: list[tuple[int, str, str]]) -> dict[int, str]:
+        """What custom emoji (id, name, image url) look like: each picture is shown to the vision model once,
+        and the short description is kept in the database, so characters know an emoji without spending
+        an image on it every time, even on chat models that can't see images."""
+        bc = self.cfg.behavior
+        ids = [i for i, _, _ in items]
+        if not (items and bc.server_emojis and bc.describe_emojis):
+            return self.cached_emoji_notes(ids)
+        async with self._emoji_lock:
+            todo = []
+            for item in items:
+                eid = item[0]
+                if eid in self._emoji_notes or eid in self._emoji_bad:
+                    continue
+                try:
+                    saved = await self.db.get_state(f"emoji:{eid}")
+                except Exception:  # noqa: BLE001 - database down: describe it again later
+                    saved = None
+                if saved:
+                    self._emoji_notes[eid] = saved
+                else:
+                    todo.append(item)
+            vision = self.cfg.provider_for("vision")
+            if todo and vision.supports_vision and self.http_session and time.time() >= self._emoji_retry_at:
+                for k in range(0, len(todo), EMOJI_BATCH):
+                    if not await self._describe_emojis(todo[k:k + EMOJI_BATCH], vision):
+                        self._emoji_retry_at = time.time() + 600
+                        break
+        return self.cached_emoji_notes(ids)
+
+    async def _describe_emojis(self, batch: list[tuple[int, str, str]], vision) -> bool:
+        """One numbered sheet of up to EMOJI_BATCH emoji, one request. False when the model couldn't be reached."""
+        raws, kept = [], []
+        for eid, name, url in batch:
+            data = await download(url, self.http_session)
+            if data:
+                raws.append(data)
+                kept.append((eid, name))
+            else:
+                self._emoji_bad.add(eid)
+        if not kept:
+            return True
+        mt, b64 = await asyncio.get_running_loop().run_in_executor(self._video_pool, numbered_sheet, raws)
+        names = "\n".join(f"{k + 1} = :{n}:" for k, (_, n) in enumerate(kept))
+        prompt = ("這張圖是 Discord 伺服器的自訂表情，每格左上角有編號，名字如下：\n" + names +
+                  "\n請用繁體中文替每個表情寫一句 20 字以內的描述：畫的是什麼、表達什麼情緒或通常拿來做什麼。"
+                  "每行一個，格式「編號. 描述」，不要寫別的。")
+        try:
+            out = strip_think(await self.llms.get(vision).complete(
+                "", [{"role": "user", "content": [image_part(mt, b64), text_part(prompt)]}], max_tokens=1024))
+        except Exception as e:  # noqa: BLE001
+            log.warning("看不懂伺服器表情的圖案（讀圖模型連不上？），10 分鐘後再試: %s", e)
+            return False
+        got = 0
+        for line in out.splitlines():
+            m = re.match(r"\s*(\d+)\s*[.、:：)）]\s*(.+)", line)
+            if not (m and 1 <= int(m.group(1)) <= len(kept)):
+                continue
+            eid, _ = kept[int(m.group(1)) - 1]
+            note = m.group(2).strip()[:60]
+            self._emoji_notes[eid] = note
+            got += 1
+            try:
+                await self.db.set_state(f"emoji:{eid}", note)
+            except Exception as e:  # noqa: BLE001
+                log.warning("表情描述存不進資料庫: %s", e)
+        log.info("看懂了 %d/%d 個伺服器表情", got, len(kept))
+        return True
+
     # ---- shared memory -------------------------------------------------------
     async def _memory_loop(self) -> None:
         """Merge notes + messages into memory once a day at memory.consolidate_time.
@@ -546,6 +627,36 @@ class FishtankBot(discord.Client):
             ch = await self.fetch_channel(channel_id)
         return ch
 
+    def _emoji_table(self, channel) -> dict:
+        """This server's custom emoji this character may post, by name ({} in DMs or when turned off)."""
+        guild = getattr(channel, "guild", None)
+        if guild is None or not self.cfg.behavior.server_emojis:
+            return {}
+        guild = self.get_guild(guild.id) or guild
+        return emojis.usable(guild.emojis)
+
+    def _can_react(self, channel) -> bool:
+        if not self.cfg.behavior.reactions:
+            return False
+        if isinstance(channel, discord.DMChannel):
+            return True
+        mine = self.get_channel(channel.id)
+        if mine is None:
+            return False
+        perms = mine.permissions_for(mine.guild.me)
+        return perms.add_reactions and perms.read_message_history
+
+    async def _react(self, target: discord.PartialMessage, tokens: list[str], table: dict) -> None:
+        for t in tokens:
+            e = emojis.reaction_target(t, table)
+            if e is None:
+                log.info("[%s] 略過不認得的反應：%s", self.persona.name, t)
+                continue
+            try:
+                await target.add_reaction(e)
+            except discord.HTTPException as err:
+                log.info("[%s] 加反應 %s 失敗: %s", self.persona.name, t, err)
+
     async def _ensure_backfill(self, channel) -> None:
         """On first use of a channel after start-up, pull recent history from Discord."""
         if channel.id in self.backfilled:
@@ -599,7 +710,9 @@ class FishtankBot(discord.Client):
                  f"- 你的名字是「{persona.name}」（Discord 顯示名稱：{self.user.display_name}）。",
                  "- 對話紀錄中別人的訊息格式是「名字: 內容」；[圖片]、[語音轉文字: …] 等標記代表附件。",
                  "- 直接用角色的口吻說話，不要在開頭加自己的名字或「名字:」，也不要替別人說話。",
-                 f"- 回覆要像群組聊天一樣自然簡短，最長不超過 {cfg.behavior.max_reply_chars} 字。"]
+                 f"- 回覆要像群組聊天一樣自然簡短：通常一兩句話，最長不超過 {cfg.behavior.max_reply_chars} 字，"
+                 "超過會被截掉。不要分很多段，不要用標題、條列或粗體排版。查資料或解釋事情時也只講重點，"
+                 "對方想知道更多會再問。"]
         co = [n for n in self.hub.character_names() if n != persona.name]
         if co:
             parts.append(f"- 這裡還有其他角色（也是 bot）：{'、'.join(co)}。你只扮演你自己，"
@@ -630,6 +743,22 @@ class FishtankBot(discord.Client):
                          f"所有角色都會看到。約定、承諾、只跟你說的事，要寫明是跟你「{persona.name}」"
                          f"（例如「小明和{persona.name}約好週末一起看電影」）。不用每句都記，記憶裡已經有的不要重複記，"
                          "也不要記密碼、地址、電話、證件號碼這類敏感資料。")
+        table = self._emoji_table(message.channel)
+        can_react = self._can_react(message.channel)
+        if table or can_react:
+            parts += ["", "# 表情"]
+        if table:
+            shown = list(table.items())[: max(0, cfg.behavior.emoji_list_limit)]
+            notes = self.hub.cached_emoji_notes([e.id for _, e in shown])
+            missing = [(e.id, n, str(e.url)) for n, e in shown if e.id not in notes]
+            if missing and cfg.behavior.describe_emojis:
+                self.hub.spawn(self.hub.emoji_notes(missing))   # in the background: this reply doesn't wait
+            parts.append("- 對話裡的 :名字: 是自訂表情。這個伺服器有這些自訂表情，回覆裡寫 :名字: 就會顯示成表情，"
+                         "只能用這裡列出的，適合時再用，不要每句都加：")
+            parts += [f"  :{n}:" + (f"（{notes[e.id]}）" if e.id in notes else "") for n, e in shown]
+        if can_react:
+            parts.append("- 想對這則訊息按表情反應時，在回覆最後加上 [反應: 😂]（一般表情或上面列出的 :名字: 都可以），"
+                         "最多 3 個，不要每次都按。只想按反應、不想說話時，可以只輸出 [反應: …]。")
         if mem:
             parts += ["", "# 你們對這些人的記憶（相關時自然運用，不要整段背出來）", mem]
         if cfg.behavior.extra_instructions.strip():
@@ -735,13 +864,25 @@ class FishtankBot(discord.Client):
 
                 history = await self.db.recent_messages(message.channel.id, message.id, cfg.behavior.history_limit)
                 current = await self.db.get_message(message.id)
-                content = current.content if current else message.clean_content
+                content = current.content if current else emojis.readable(message.clean_content)
                 if isinstance(ref, discord.Message):
-                    quoted = (ref.clean_content or describe_attachments(ref))[:200]
+                    quoted = (emojis.readable(ref.clean_content) or describe_attachments(ref))[:200]
                     content = f"（回覆 {ref.author.display_name} 的「{quoted}」）{content}"
 
                 provider = cfg.provider_for("interject" if interject else "chat", persona)
                 current_parts = [text_part(f"{message.author.display_name}: {content}")]
+                if cfg.behavior.server_emojis:
+                    used = emojis.found(message.content)
+                    notes = self.hub.cached_emoji_notes([i for i, _, _ in used])
+                    if len(notes) < len(used):
+                        # a background run may be describing the whole server's emoji: don't hold the reply for it
+                        try:
+                            notes = await asyncio.wait_for(asyncio.shield(self.hub.spawn(self.hub.emoji_notes(used))), 30)
+                        except asyncio.TimeoutError:
+                            log.info("[%s] 表情圖案還沒看完，這次先只用名字", persona.name)
+                    lines = [f":{n}: 是{notes[i]}" for i, n, _ in used if i in notes]
+                    if lines:
+                        current_parts.append(text_part(f"[表情說明] {'；'.join(lines)}"))
                 links = await self.hub.read_links(message)
                 if links:
                     current_parts.append(text_part(links))
@@ -786,21 +927,22 @@ class FishtankBot(discord.Client):
                         raw = await llm.complete(system, turns, **kwargs)
                 else:
                     raw = await llm.complete(system, turns, **kwargs)
-                reply = self.postprocess(raw)
+                reply, reacts = emojis.split_reactions(self.postprocess(raw))
                 if persona.locked and reply and SKIP_TOKEN not in reply:
                     reply = await self._unparrot(reply, history, system, turns, llm)
                 if not interject:
                     # someone called this character: it must answer something
                     reply = reply.replace(SKIP_TOKEN, "").strip()
-                    if not reply:
+                    if not reply and not reacts:
                         retry_tokens = max(provider.max_tokens * 2, 1024)
                         log.warning("[%s] 模型 %s 回了空白，不帶工具、輸出上限加到 %d 再試一次",
                                     persona.name, provider.model, retry_tokens)
-                        reply = self.postprocess(await llm.complete(system, turns, max_tokens=retry_tokens))
+                        reply, reacts = emojis.split_reactions(
+                            self.postprocess(await llm.complete(system, turns, max_tokens=retry_tokens)))
                         reply = reply.replace(SKIP_TOKEN, "").strip()
                         if reply and persona.locked:
                             reply = await self._unparrot(reply, history, system, turns, llm)
-                    if not reply:
+                    if not reply and not reacts:
                         reply = self.error_line()
                         if not reply:
                             log.warning("[%s] 重試後還是空白；出錯回覆設為空白，所以這次不說話", persona.name)
@@ -816,16 +958,27 @@ class FishtankBot(discord.Client):
                         pass
                 return
 
-            if not reply or (interject and SKIP_TOKEN in reply):
+            if not self._can_react(channel):
+                reacts = []
+            if (not reply and not reacts) or (interject and SKIP_TOKEN in reply):
                 log.info("[%s] %s 決定不插話", persona.name, channel_label(message.channel))
                 return
-            reply = reply.replace(SKIP_TOKEN, "").strip()[: cfg.behavior.max_reply_chars]
+            reply = clip_reply(reply.replace(SKIP_TOKEN, "").strip(), cfg.behavior.max_reply_chars)
             ping = cfg.interject.mention_user if interject else cfg.discord.mention_author_on_reply
-            try:
-                await self._send(channel, target, reply, interject, ping)
-            except discord.HTTPException as e:
-                log.error("[%s] 送出訊息失敗: %s", persona.name, e)
-                return
+            table = self._emoji_table(channel)
+            if reply:
+                try:
+                    await self._send(channel, target, emojis.render(reply, table), interject, ping)
+                except discord.HTTPException as e:
+                    log.error("[%s] 送出訊息失敗: %s", persona.name, e)
+                    return
+            if reacts:
+                await self._react(target, reacts, table)
+                log.info("[%s] 對 %s 的訊息按了反應：%s", persona.name, message.author.display_name, " ".join(reacts))
+                if not reply:
+                    if not interject:
+                        self.engage(message.channel.id)
+                    return
             if interject:
                 log.info("[%s] %s 插話：%s", persona.name, channel_label(message.channel), reply[:80])
             else:
@@ -842,7 +995,8 @@ class FishtankBot(discord.Client):
         retry_system = (f"{system}\n\n# 重寫要求\n你剛才想說：「{reply}」\n問題：{'；'.join(problems)}。\n"
                         f"請用「{name}」自己的口吻重新回覆同一件事，不要用別人的口頭禪，不要照抄別人的話。只輸出新的回覆。")
         try:
-            second = self.postprocess(await llm.complete(retry_system, turns))
+            # the first draft's reactions stand; the rewrite is only the text
+            second = emojis.split_reactions(self.postprocess(await llm.complete(retry_system, turns)))[0]
         except Exception as e:  # noqa: BLE001
             log.warning("[%s] 重寫失敗，改用清理過的原回覆: %s", name, e)
             second = ""
@@ -861,6 +1015,44 @@ class FishtankBot(discord.Client):
 
 
 # ============================================================================ helpers ====
+_SENTENCE_END = "。！？!?…～~」』）)\n"
+
+
+def clip_reply(text: str, limit: int) -> str:
+    """At most `limit` characters, ending at the last sentence end that keeps at least half of it,
+    so a long reply loses its tail instead of stopping mid-word. Blank lines between paragraphs are squeezed."""
+    text = re.sub(r"\n\s*\n+", "\n", text).strip()
+    if limit <= 0 or len(text) <= limit:
+        return text
+    cut = text[:limit]
+    end = max(cut.rfind(c) for c in _SENTENCE_END)
+    if end + 1 >= limit // 2:
+        return cut[: end + 1].rstrip()
+    return cut[: limit - 1].rstrip() + "…"
+
+
+def quiet_closed_sockets(loop: asyncio.AbstractEventLoop) -> None:
+    """Windows' asyncio loop logs a full traceback (OSError WinError 10022) when it tidies up a connection the
+    other side already dropped, e.g. a server that refused or reset it. Nothing is lost and nothing can be done
+    about it, so it goes to the debug log; every other loop error is still logged as before."""
+    if sys.platform != "win32":
+        return
+    previous = loop.get_exception_handler()
+
+    def handler(lp: asyncio.AbstractEventLoop, context: dict) -> None:
+        exc = context.get("exception")
+        if (isinstance(exc, OSError) and getattr(exc, "winerror", None) == 10022
+                and "_call_connection_lost" in str(context.get("message", ""))):
+            log.debug("忽略 Windows 關閉已斷線連線時的錯誤: %s", exc)
+            return
+        if previous is not None:
+            previous(lp, context)
+        else:
+            lp.default_exception_handler(context)
+
+    loop.set_exception_handler(handler)
+
+
 async def run_bot(bot: FishtankBot, token: str) -> str:
     """Run one character until it is closed. Returns "" on a clean stop, otherwise an error message."""
     pid = bot.persona_id
@@ -892,6 +1084,7 @@ PARROT_MIN_CHARS = 12  # copying this many characters in a row counts as parroti
 MEMORY_RETRIES = 3     # how many times to redo a merge when the note was edited while the AI was working
 MAX_BATCHES = 50       # safety stop for one user's backlog in a single run
 MAX_NOTES_IN_PROMPT = 15
+EMOJI_BATCH = 16          # emoji per description request (one picture, 4 x 4)
 LAST_MERGE_KEY = "memory_last_merge"
 
 REMEMBER_TOOL = {

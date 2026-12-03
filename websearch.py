@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import json
 import logging
 import re
 import socket
@@ -80,6 +81,7 @@ def extract_urls(text: str, limit: int) -> list[str]:
 
 # Python's is_private does not include CGNAT 100.64.0.0/10, which Tailscale and carrier NAT use
 _EXTRA_BLOCKED = [ipaddress.ip_network("100.64.0.0/10")]
+_DEFAULT_PORTS = {"http": 80, "https": 443}
 
 
 def _ip_blocked(ip: str) -> bool:
@@ -207,9 +209,22 @@ class WebTools:
                 for x in (data.get("web") or {}).get("results", [])[: self.cfg.max_results]]
 
     # ---- fetch -------------------------------------------------------------
+    def _is_searxng(self, url: str) -> bool:
+        """The SearXNG set in settings often sits on the LAN; reading it is allowed, but only that host and port,
+        not other services on the same machine."""
+        base = self.cfg.searxng_url.strip()
+        if not base:
+            return False
+        try:
+            a, b = urlparse(base), urlparse(url)
+            return (b.scheme in ("http", "https") and bool(b.hostname) and b.hostname == a.hostname
+                    and (b.port or _DEFAULT_PORTS[b.scheme]) == (a.port or _DEFAULT_PORTS.get(a.scheme, 0)))
+        except ValueError:   # a malformed port
+            return False
+
     async def host_allowed(self, url: str) -> bool:
-        """False for this computer / the local network (unless allowed in settings)."""
-        if self.cfg.allow_private_hosts:
+        """False for this computer / the local network (unless allowed in settings, or it is the SearXNG)."""
+        if self.cfg.allow_private_hosts or self._is_searxng(url):
             return True
         host = urlparse(url).hostname
         if not host:
@@ -254,7 +269,14 @@ class WebTools:
         return self._trim(page)
 
     def _trim(self, page: dict) -> dict:
-        text = re.sub(r"\n{3,}", "\n\n", page.get("text") or "").strip()
+        text = (page.get("text") or "").strip()
+        if text[:1] in ("{", "["):
+            # APIs (SearXNG's format=json among them) write Chinese as \uXXXX: six times longer, hard to read
+            try:
+                text = json.dumps(json.loads(text), ensure_ascii=False, indent=1)
+            except ValueError:
+                pass
+        text = re.sub(r"\n{3,}", "\n\n", text).strip()
         limit = self.cfg.max_page_chars
         if len(text) > limit:
             text = text[:limit] + "\n…（以下省略）"

@@ -91,6 +91,34 @@ def contact_sheet(frames: list[tuple[float, str, str]], max_side: int = 1568) ->
     return _encode(sheet, max_side)
 
 
+def numbered_sheet(raws: list[bytes], cell: int = 160) -> tuple[str, str]:
+    """Small images (e.g. emoji) in one grid, each numbered from 1, so one request can ask about all of them.
+    Animated images show their first frame; transparent ones sit on grey so dark and light emoji both show."""
+    from PIL import ImageDraw, ImageFont
+    cols = min(4, len(raws))
+    rows = -(-len(raws) // cols)
+    sheet = Image.new("RGB", (cols * cell, rows * cell), (128, 128, 128))
+    try:
+        font = ImageFont.load_default(size=22)
+    except TypeError:   # Pillow < 10.1
+        font = ImageFont.load_default()
+    draw = ImageDraw.Draw(sheet)
+    for k, raw in enumerate(raws):
+        x, y = (k % cols) * cell, (k // cols) * cell
+        try:
+            img = Image.open(io.BytesIO(raw))
+            img.seek(0)
+            img = img.convert("RGBA")
+            img.thumbnail((cell - 36, cell - 36), Image.LANCZOS)
+            sheet.paste(img, (x + (cell - img.width) // 2, y + 28 + (cell - 28 - img.height) // 2), img)
+        except Exception:  # noqa: BLE001 - a broken one leaves its cell empty
+            pass
+        label = f" {k + 1} "
+        draw.rectangle(draw.textbbox((x, y), label, font=font), fill="black")
+        draw.text((x, y), label, fill="yellow", font=font)
+    return _encode(sheet, 1568)
+
+
 def prepare_video(raw: bytes, count: int, max_side: int = 1024) -> tuple[str, list, tuple | None, str]:
     """Blocking (run it off the event loop): (base64 of the whole video, frames, contact sheet, error or "")."""
     b64 = base64.b64encode(raw).decode()

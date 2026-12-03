@@ -768,6 +768,16 @@ class MainWindow(QMainWindow):
         f.addRow("影片截圖張數", self.b_video_frames)
         self.b_video_mb = spin(1, 500, 5, " MB")
         f.addRow("影片大小上限", self.b_video_mb)
+        self.b_emoji = QCheckBox("角色看得懂、也會用伺服器的自訂表情")
+        f.addRow("", self.b_emoji)
+        self.b_emoji_desc = QCheckBox("用讀圖模型看懂表情圖案（每個表情只看一次，存進資料庫）")
+        self.b_emoji_desc.setToolTip("用「讀圖」用途的 AI 服務；沒有能讀圖的服務時，角色只看得到表情名字。")
+        f.addRow("", self.b_emoji_desc)
+        self.b_emoji_limit = spin(0, 500, 10, " 個")
+        self.b_emoji_limit.setSpecialValueText("不列出")
+        f.addRow("提示裡最多列幾個表情", self.b_emoji_limit)
+        self.b_react = QCheckBox("角色可以對訊息按表情反應（需要「新增反應」權限）")
+        f.addRow("", self.b_react)
         self.b_error = QLineEdit()
         self.b_error.setPlaceholderText("留空 = 出錯時不說話；{name} 會換成角色名字；角色頁可以替每個角色另外設定")
         f.addRow("出錯時的回覆", self.b_error)
@@ -1694,6 +1704,10 @@ class MainWindow(QMainWindow):
         self.b_img_side.setValue(b.image_max_side)
         self.b_video_frames.setValue(b.video_frames)
         self.b_video_mb.setValue(b.max_video_mb)
+        self.b_emoji.setChecked(b.server_emojis)
+        self.b_emoji_desc.setChecked(b.describe_emojis)
+        self.b_emoji_limit.setValue(b.emoji_list_limit)
+        self.b_react.setChecked(b.reactions)
         self.b_error.setText(b.error_reply)
         self.b_extra.setPlainText(b.extra_instructions)
 
@@ -1807,6 +1821,10 @@ class MainWindow(QMainWindow):
                     "image_max_side": self.b_img_side.value(),
                     "video_frames": self.b_video_frames.value(),
                     "max_video_mb": self.b_video_mb.value(),
+                    "server_emojis": self.b_emoji.isChecked(),
+                    "describe_emojis": self.b_emoji_desc.isChecked(),
+                    "emoji_list_limit": self.b_emoji_limit.value(),
+                    "reactions": self.b_react.isChecked(),
                     "error_reply": self.b_error.text(),
                     "extra_instructions": self.b_extra.toPlainText(),
                 },

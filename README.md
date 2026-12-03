@@ -64,10 +64,12 @@
 - **共用的使用者記憶**：見上方「設計重點」。角色可即時記筆記，每天定時整理一次。
 - **圖片**：附件、貼圖、連結預覽圖都會送給有視覺能力的模型；對話模型看不到圖時，改用「看圖」模型先描述圖片。回覆一張舊圖片並標記 bot 也會一起帶上那張圖。
 - **影片**：能直接看影片的服務（「AI 服務」頁勾「能直接看整段影片」，例如 Gemini、Qwen-VL；只限 OpenAI 類型）會收到整段影片；其他能看圖的模型收到平均分布的幾張截圖（附時間）。張數和大小上限在「行為」頁，張數 0 = 不看影片。伺服器一次收的圖有上限時（「AI 服務」頁的「每次最多幾張圖」，或伺服器回錯誤時自動偵測），截圖會拼成一張附編號和時間的圖。截圖用 PyAV（`pip install av`，內含 ffmpeg），解碼和編碼都在背景執行緒，不會卡住 bot。
+- **伺服器表情**：訊息裡的自訂表情會變成好讀的 `:名字:`；角色提示裡會列出這個伺服器的自訂表情，角色寫 `:名字:` 就會送出真的表情。「看圖」模型會把每個表情圖案看一次，寫一句描述存進資料庫，之後所有角色都知道那個表情長什麼樣子，不必每次送圖（讀圖模型沒開時先只用名字，10 分鐘後再試）。只用得到同一個伺服器的表情，限定身分組才能用的表情會略過。
+- **表情反應**：角色回覆裡寫 `[反應: 😂 :名字:]` 會被拿掉，改成在對方訊息上按反應（最多 3 個），也可以只按反應不說話。需要「新增反應」權限。表情和反應都能在「行為」頁關掉。
 - **語音**：Discord 語音訊息 / 音訊附件轉文字（OpenAI 相容 `/audio/transcriptions` API，或本機 faster-whisper）。
-- **上網**：角色可以用 `web_search` 搜尋、`fetch_url` 讀網頁（function calling，由程式代為執行，不需要瀏覽器擴充功能）；使用者貼的連結會自動讀取。搜尋依序嘗試自架 SearXNG → Brave Search API（沒設定或失敗就換下一個；都沒設定就只讀網頁），不使用 Google / Bing 等公開搜尋網站。
+- **上網**：角色可以用 `web_search` 搜尋、`fetch_url` 讀網頁（function calling，由程式代為執行，不需要瀏覽器擴充功能）；使用者貼的連結會自動讀取。搜尋依序嘗試自架 SearXNG → Brave Search API（沒設定或失敗就換下一個；都沒設定就只讀網頁），不使用 Google / Bing 等公開搜尋網站。SearXNG 的架法見 [SEARXNG.md](SEARXNG.md)（Docker Compose），飛牛OS 見 [SEARXNG_FNOS.md](SEARXNG_FNOS.md)。
 - **無頭瀏覽器讀網頁**：一般讀取失敗或內容太少（需要 JavaScript 的網站）時，用 Playwright 開電腦上的 Chrome / Edge 來讀。每次都是全新、沒登入的臨時瀏覽器，只讀文字。網站要求人機驗證或登入時，角色會直接說看不到，不會嘗試繞過。
-- **擋本機 / 內網**：不讀 127.x、10.x、172.16–31.x、192.168.x、169.254.x、100.64–127.x（Tailscale / CGNAT）、IPv6 本機與內網位址；網頁裡偷連這些位址的請求也會被擋。
+- **擋本機 / 內網**：不讀 127.x、10.x、172.16–31.x、192.168.x、169.254.x、100.64–127.x（Tailscale / CGNAT）、IPv6 本機與內網位址；網頁裡偷連這些位址的請求也會被擋。例外是「網路」頁設定的 SearXNG：只放行那台主機的那個埠號（例如 `192.168.1.1:8888`），同一台機器的其他服務照樣擋。讀到的 JSON（例如 SearXNG 的 `format=json`）會把 `\uXXXX` 轉回正常文字再給模型。
 - **資料庫**：透過 SQLAlchemy，預設 SQLite，可在 GUI 切換到 PostgreSQL、MySQL / MariaDB、Microsoft SQL Server。
 
 ## 安裝
@@ -113,8 +115,49 @@ python -m venv .venv
 每個角色都要做一次：
 
 1. 到 [Discord Developer Portal](https://discord.com/developers/applications) 建立 Application（名字、頭像就是角色在 Discord 上的樣子）→ **Bot** → 取得 token，貼到 GUI「角色」頁該角色的 token 欄。
-2. 同一頁開啟 **MESSAGE CONTENT INTENT**（沒開會讀不到訊息內容）。
-3. OAuth2 → URL Generator 勾 `bot`，權限至少：View Channels、Send Messages、Send Messages in Threads、Read Message History，用產生的連結邀請 bot。
+2. 同一頁的 **Privileged Gateway Intents** 開啟 **Message Content Intent**（見下方 Intent 表）。
+3. OAuth2 → URL Generator 勾 `bot`，再勾下方權限表裡「必要」的權限，用產生的連結邀請 bot。
+4. （選用）設成私人 bot，只有你能把它加進伺服器：
+   1. 先到 **安裝** 頁 → **安裝連結**，從「Discord 提供的連結」改成 **無**，儲存。
+   2. 再回 **機器人** 頁，取消勾選 **公開機器人**，儲存。
+
+   順序不能反。安裝連結還是「Discord 提供的連結」時就取消「公開機器人」，存檔會被擋，出現「私人應用程式不得使用預設授權連結」的錯誤。改成私人後，第 3 步產生的邀請連結照樣能用，只是只有你能用。
+
+### Privileged Gateway Intents
+
+中文版 Developer Portal 上這三個 Intent 的名稱沒有翻譯，照網頁寫英文。
+The Chinese Developer Portal leaves these intent names in English, so they're listed as shown there.
+
+| Intent | 必要？ Required? | 用途 | Purpose |
+|---|---|---|---|
+| Presence Intent | ❌ 不需要 | — | — |
+| Server Members Intent | ❌ 不需要 | — | — |
+| Message Content Intent | ✅ 必要 | 讀訊息文字、附件和嵌入內容；沒開只會收到空訊息 | Read message text, attachments and embeds; without it messages arrive empty |
+
+### Bot 權限 Bot permissions
+
+中文名稱照 Developer Portal「機器人」頁的「機器人權限」勾選表。
+Chinese names match the "Bot Permissions" checklist on the Developer Portal's Bot page.
+
+| 分類 Category | 權限 | Permission | 必要？ Required? | 用途 | Purpose |
+|---|---|---|---|---|---|
+| 一般權限 General | 檢視頻道 | View Channels | ✅ 必要 | 看到頻道、收到裡面的訊息 | See the channel and receive its messages |
+| 一般權限 General | 管理者 | Administrator | ❌ 不要勾 | — | Don't grant it |
+| 文字權限 Text | 傳送訊息 | Send Messages | ✅ 必要 | 在頻道裡回話、顯示「正在輸入…」 | Reply in channels and show the typing indicator |
+| 文字權限 Text | 在討論串中傳送訊息 | Send Messages in Threads | ✅ 必要（要在討論串裡聊天時） | 在討論串裡回話 | Reply inside threads |
+| 文字權限 Text | 讀取訊息歷史記錄 | Read Message History | ✅ 必要 | 讀最近的對話當上下文、讀被回覆的那則訊息、用「回覆」功能回話 | Read recent messages as context, fetch the message being replied to, and reply to messages |
+| 文字權限 Text | 嵌入連結 | Embed Links | ⭕ 選用 | 角色貼出的網址會顯示預覽 | Show previews for links the character posts |
+| 文字權限 Text | 附加檔案 | Attach Files | ❌ 不需要 | 角色只傳文字 | Characters only send text |
+| 文字權限 Text | 新增反應 | Add Reactions | ⭕ 選用 | 角色對訊息按表情反應 | Let characters react to messages with emoji |
+| 文字權限 Text | 使用外部表情符號 | Use External Emojis | ❌ 不需要 | 角色只用同一個伺服器的表情，這不用額外權限 | Characters only use the current server's emoji, which needs no extra permission |
+| 文字權限 Text | 提及所有人 | Mention Everyone | ❌ 不需要 | 程式關掉了所有大範圍標記，最多只 ping 被回覆的人 | Mass mentions are disabled in code; at most the person being replied to is pinged |
+| 語音權限 Voice | （全部） | (all) | ❌ 不需要 | 角色不進語音頻道 | Characters don't join voice channels |
+
+其他沒列出的權限都不用勾。只勾 4 個必要權限時，「權限整數」是 `274877975552`；再加「嵌入連結」是 `274877991936`；再加「新增反應」是 `274877992000`。
+Leave every other box unchecked. With just the 4 required permissions the permissions integer is `274877975552`; adding Embed Links makes it `274877991936`, and adding Add Reactions too makes it `274877992000`.
+
+沒有「檢視頻道」或「傳送訊息」權限的頻道，角色會自動略過，不會報錯。
+Channels where the bot lacks View Channels or Send Messages are skipped silently.
 
 ## 設定重點
 
@@ -141,7 +184,8 @@ python -m venv .venv
 | `llm.py` | OpenAI / Anthropic 相容 API 的統一介面（含圖片、工具呼叫） |
 | `websearch.py` | 上網搜尋、讀網頁、擋本機 / 內網 |
 | `browser.py` | Playwright 無頭瀏覽器讀網頁、偵測被擋的頁面 |
-| `media.py` | 圖片縮放轉檔、影片截圖、語音轉文字 |
+| `media.py` | 圖片縮放轉檔、影片截圖、表情拼圖、語音轉文字 |
+| `emojis.py` | 自訂表情的 `<:名字:ID>` ↔ `:名字:` 轉換、解析 `[反應: …]` |
 | `memory_export.py` | 使用者記憶的匯出（JSON / Markdown）與匯入（JSON） |
 | `store.py` | 所有資料庫存取（SQLAlchemy）：訊息紀錄、共用記憶、即時筆記、排程狀態；網址組裝、跨資料庫轉換 |
 | `config.py` | 設定結構與 YAML 讀寫 |

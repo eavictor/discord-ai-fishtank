@@ -134,6 +134,10 @@ class BehaviorConfig(BaseModel):
     image_max_side: int = 1568
     video_frames: int = 6              # frames taken from a video for models that only see images; 0 = ignore videos
     max_video_mb: int = 20             # larger videos are not downloaded
+    server_emojis: bool = True         # characters read :name: and may use this server's custom emoji
+    describe_emojis: bool = True       # the vision model looks at each emoji picture once and describes it
+    emoji_list_limit: int = 50         # at most this many emoji names go into the system prompt
+    reactions: bool = True             # characters may react to the message with [反應: …]
     error_reply: str = "（{name}腦袋打結了…等等再試試）"   # shared fallback; {name} = character name; "" = say nothing
     extra_instructions: str = ""       # appended to every system prompt
 
