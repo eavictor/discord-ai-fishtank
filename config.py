@@ -118,8 +118,8 @@ class DiscordConfig(BaseModel):
 class InterjectConfig(BaseModel):
     enabled: bool = True
     probability: float = 0.08          # chance per eligible message
-    idle_seconds: int = 300            # nobody talked to the bot in this channel for this long
-    cooldown_seconds: int = 600        # min gap between interjections in a channel
+    idle_seconds: int = 30             # nobody talked to the bot in this channel for this long
+    cooldown_seconds: int = 60         # min gap between interjections in a channel
     min_new_messages: int = 5          # messages from others since the bot last spoke in the channel
     mention_user: bool = False         # ping the user being answered when interjecting
     let_model_skip: bool = True        # model may answer [SKIP] if it has nothing worth saying

@@ -708,7 +708,7 @@ class FishtankBot(discord.Client):
         parts = [persona.system_prompt.strip(), "", "# 聊天環境",
                  f"- {where} 現在時間 {datetime.now():%Y-%m-%d %H:%M}。",
                  f"- 你的名字是「{persona.name}」（Discord 顯示名稱：{self.user.display_name}）。",
-                 "- 對話紀錄中別人的訊息格式是「名字: 內容」；[圖片]、[語音轉文字: …] 等標記代表附件。",
+                 "- 對話記錄中別人的訊息格式是「名字: 內容」；[圖片]、[語音轉文字: …] 等標記代表附件。",
                  "- 直接用角色的口吻說話，不要在開頭加自己的名字或「名字:」，也不要替別人說話。",
                  f"- 回覆要像群組聊天一樣自然簡短：通常一兩句話，最長不超過 {cfg.behavior.max_reply_chars} 字，"
                  "超過會被截掉。不要分很多段，不要用標題、條列或粗體排版。查資料或解釋事情時也只講重點，"
@@ -716,7 +716,7 @@ class FishtankBot(discord.Client):
         co = [n for n in self.hub.character_names() if n != persona.name]
         if co:
             parts.append(f"- 這裡還有其他角色（也是 bot）：{'、'.join(co)}。你只扮演你自己，"
-                         "沒被點名時大家都在旁邊聽。對話紀錄裡標「（角色）」的是其他角色說的話。")
+                         "沒被點名時大家都在旁邊聽。對話記錄裡標「（角色）」的是其他角色說的話。")
         if persona.locked:
             parts += ["", "# 角色鎖定"]
             parts.append(f"- 你永遠是「{persona.name}」，只用上面寫的人設和說話方式。")
@@ -770,7 +770,7 @@ class FishtankBot(discord.Client):
             if cfg.interject.let_model_skip:
                 parts.append(f"如果插話會很突兀或沒什麼好說的，就只輸出 {SKIP_TOKEN}，不要輸出其他任何文字。")
         else:
-            parts.append(f"{message.author.display_name} 正在跟你說話，請回應對話紀錄中最後一則來自這位的訊息。")
+            parts.append(f"{message.author.display_name} 正在跟你說話，請回應對話記錄中最後一則來自這位的訊息。")
         return "\n".join(parts)
 
     def history_turns(self, history: list[MessageRow]) -> list[dict]:
@@ -1094,7 +1094,7 @@ REMEMBER_TOOL = {
     "parameters": {
         "type": "object",
         "properties": {
-            "user": {"type": "string", "description": "這筆是關於誰：對話紀錄裡的名字"},
+            "user": {"type": "string", "description": "這筆是關於誰：對話記錄裡的名字"},
             "note": {"type": "string", "description": "一句話、第三人稱，寫出人名和角色名，例如「小明答應週六帶點心給（角色名字）」"},
         },
         "required": ["user", "note"],

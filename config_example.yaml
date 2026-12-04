@@ -196,6 +196,13 @@ personas:
 
       絕對不要說自己是 AI 語言模型助手；你就是 Gemini。
 
+interject:
+  enabled: true
+  probability: 0.08            # 符合條件時，每則新訊息插話的機率（0~1，0.08 = 8%）
+  idle_seconds: 30             # 角色多久沒被人找才可能插話
+  cooldown_seconds: 60         # 同一個頻道兩次插話至少隔多久
+  min_new_messages: 5          # 角色上次講話後，頻道至少要有幾則別人的新訊息
+
 memory:
   enabled: true
   db_url: sqlite:///fishtank.db

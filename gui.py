@@ -180,10 +180,12 @@ class MainWindow(QMainWindow):
         self.run_table = QTableWidget(0, 4)
         self.run_table.setHorizontalHeaderLabels(["角色", "啟用", "狀態", ""])
         hh = self.run_table.horizontalHeader()
-        hh.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        hh.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        # 角色 / 啟用 / button: drag the header edges to resize; 狀態 takes the rest of the width
+        for col, width in ((0, 220), (1, 60), (3, 110)):
+            hh.setSectionResizeMode(col, QHeaderView.Interactive)
+            self.run_table.setColumnWidth(col, width)
         hh.setSectionResizeMode(2, QHeaderView.Stretch)
-        hh.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        hh.setMinimumSectionSize(40)
         self.run_table.verticalHeader().setVisible(False)
         self.run_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.run_table.setSelectionMode(QAbstractItemView.NoSelection)
@@ -192,8 +194,8 @@ class MainWindow(QMainWindow):
         lay.addWidget(hint("啟動前會先儲存設定。執行中按「儲存設定」會即時套用；改了某個角色的 token 要重新啟動該角色，"
                            "改了資料庫 URL 要全部停止再啟動。所有角色共用對使用者的記憶，沒被點名的角色也會旁聽。"))
         row = QHBoxLayout()
-        row.addWidget(QLabel("紀錄"), 1)
-        clear_btn = QPushButton("清除紀錄")
+        row.addWidget(QLabel("記錄"), 1)
+        clear_btn = QPushButton("清除記錄")
         row.addWidget(clear_btn)
         lay.addLayout(row)
         self.log_view = mono(QPlainTextEdit())
@@ -907,7 +909,7 @@ class MainWindow(QMainWindow):
 
     # ---- database settings (part of the memory tab)
     def _build_database_box(self) -> QWidget:
-        g = QGroupBox("資料庫（訊息紀錄、使用者記憶、即時筆記都存在這裡）")
+        g = QGroupBox("資料庫（訊息記錄、使用者記憶、即時筆記都存在這裡）")
         f = QFormLayout(g)
         self.db_form = f
         self.db_kind = QComboBox()
@@ -963,7 +965,7 @@ class MainWindow(QMainWindow):
         bl.addWidget(convert)
         bl.addStretch(1)
         f.addRow("", btns)
-        f.addRow(hint("資料庫要先在伺服器上建立好（資料表會自動建立）。換資料庫時，按「轉換」把聊天紀錄、記憶、"
+        f.addRow(hint("資料庫要先在伺服器上建立好（資料表會自動建立）。換資料庫時，按「轉換」把聊天記錄、記憶、"
                       "即時筆記複製過去，否則新資料庫從空的開始；存檔後要全部停止再啟動角色才會生效。"))
         self._db_prev_kind = "sqlite"
         return g
@@ -1070,7 +1072,7 @@ class MainWindow(QMainWindow):
             return
         if QMessageBox.question(
                 self, "轉換資料庫",
-                f"從目前使用中的資料庫：\n{safe_url(source)}\n\n把聊天紀錄、使用者記憶、即時筆記、排程狀態複製到：\n"
+                f"從目前使用中的資料庫：\n{safe_url(source)}\n\n把聊天記錄、使用者記憶、即時筆記、排程狀態複製到：\n"
                 f"{safe_url(target)}\n\n新資料庫已經有的資料會跳過、不會覆蓋；原本的資料庫不會被修改或刪除。"
                 "可以重複執行。要開始嗎？") != QMessageBox.Yes:
             return
@@ -1194,9 +1196,21 @@ class MainWindow(QMainWindow):
         msg_box = QWidget()
         ml = QVBoxLayout(msg_box)
         ml.setContentsMargins(0, 0, 0, 0)
-        ml.addWidget(QLabel("這位使用者最近的訊息（唯讀，方便對照）"))
-        self.um_messages = QPlainTextEdit()
-        self.um_messages.setReadOnly(True)
+        mrow = QHBoxLayout()
+        mrow.addWidget(QLabel("這位使用者最近的訊息（角色拿來當對話上下文，也會整理進記憶）"), 1)
+        self.um_msg_delete = QPushButton("刪除選取的訊息")
+        self.um_msg_delete.setToolTip("可以按住 Ctrl 或 Shift 一次選好幾則")
+        self.um_msg_delete.clicked.connect(self._delete_messages)
+        self.um_msg_delete_all = QPushButton("刪除這位的所有訊息")
+        self.um_msg_delete_all.clicked.connect(self._delete_all_messages)
+        mrow.addWidget(self.um_msg_delete)
+        mrow.addWidget(self.um_msg_delete_all)
+        ml.addLayout(mrow)
+        self.um_messages = QListWidget()
+        self.um_messages.setWordWrap(True)
+        self.um_messages.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.um_messages.itemSelectionChanged.connect(
+            lambda: self.um_msg_delete.setEnabled(bool(self.um_messages.selectedItems())))
         ml.addWidget(self.um_messages, 1)
         right.addWidget(msg_box)
         right.setSizes([380, 150, 200])
@@ -1457,6 +1471,8 @@ class MainWindow(QMainWindow):
         self._set_editor_enabled(user is not None)
         self._update_memory_labels()
         self.um_messages.clear()
+        self.um_msg_delete.setEnabled(False)
+        self.um_msg_delete_all.setEnabled(False)
         self.um_notes.clear()
         self.um_note_delete.setEnabled(False)
         if not user:
@@ -1471,9 +1487,62 @@ class MainWindow(QMainWindow):
             item.setData(Qt.UserRole, n.id)
             self.um_notes.addItem(item)
         self.um_note_delete.setEnabled(bool(notes))
-        self.um_messages.setPlainText("\n".join(
-            f"[{datetime.fromtimestamp(m.created_at):%m-%d %H:%M}] {m.content}" for m in msgs) or "（資料庫裡沒有這位的訊息）")
-        self.um_messages.moveCursor(QTextCursor.End)
+        self._fill_messages(msgs)
+
+    def _fill_messages(self, msgs) -> None:
+        self.um_messages.clear()
+        for m in msgs:
+            item = QListWidgetItem(f"[{datetime.fromtimestamp(m.created_at):%m-%d %H:%M}] {m.content}")
+            item.setData(Qt.UserRole, m.message_id)
+            self.um_messages.addItem(item)
+        if not msgs:
+            placeholder = QListWidgetItem("（資料庫裡沒有這位的訊息）")
+            placeholder.setFlags(Qt.NoItemFlags)
+            self.um_messages.addItem(placeholder)
+        self.um_msg_delete.setEnabled(False)
+        self.um_msg_delete_all.setEnabled(bool(msgs))
+        self.um_messages.scrollToBottom()
+
+    def _after_messages_deleted(self, uid: int) -> None:
+        """Show the messages left and the new 待整理訊息 count, without touching an open memory edit."""
+        got = self._db(lambda st: (st.messages_by_author(uid, 50), st.all_users()), "無法重新讀取")
+        if got is DB_FAILED or self._mem_uid != uid:
+            return
+        msgs, users = got
+        fresh = {u["user_id"]: u for u in users}
+        for u in self._users:
+            if u["user_id"] in fresh:
+                u["pending"] = fresh[u["user_id"]]["pending"]
+        self._fill_messages(msgs)
+        self._fill_user_table()
+
+    def _delete_messages(self) -> None:
+        user = self._current_user()
+        items = [i for i in self.um_messages.selectedItems() if i.data(Qt.UserRole)]
+        if not user or not items:
+            return
+        preview = "\n".join(i.text()[:80] for i in items[:5]) + ("\n…" if len(items) > 5 else "")
+        if QMessageBox.question(self, "刪除訊息", f"刪除選取的 {len(items)} 則訊息？\n\n{preview}\n\n"
+                                "刪除後角色不會再拿它們當上下文，也不會整理進記憶；已經整理進記憶的內容"
+                                "要在上面的記憶裡自己改。只刪這個程式資料庫裡的記錄，不會刪 Discord 上的訊息。"
+                                ) != QMessageBox.Yes:
+            return
+        ids = [i.data(Qt.UserRole) for i in items]
+        if self._db(lambda st: st.delete_messages(ids), "刪除失敗") is not DB_FAILED:
+            self._after_messages_deleted(user["user_id"])
+
+    def _delete_all_messages(self) -> None:
+        user = self._current_user()
+        if not user:
+            return
+        if QMessageBox.question(self, "刪除所有訊息", f"刪除資料庫裡「{user['name']}」的所有訊息？\n\n"
+                                "包含上面列表沒顯示的舊訊息；角色回覆這位的訊息會保留。刪除後無法復原。"
+                                "只刪這個程式資料庫裡的記錄，不會刪 Discord 上的訊息。") != QMessageBox.Yes:
+            return
+        n = self._db(lambda st: st.delete_messages_by_author(user["user_id"]), "刪除失敗")
+        if n is not DB_FAILED:
+            self._after_messages_deleted(user["user_id"])
+            QMessageBox.information(self, "刪除完成", f"刪除了 {n} 則訊息。")
 
     def _on_memory_edited(self) -> None:
         if self._mem_loading:

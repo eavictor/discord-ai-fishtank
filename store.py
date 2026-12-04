@@ -362,6 +362,23 @@ class Store:
             if s.get(Message, m.message_id) is None:
                 s.add(Message(**m.__dict__))
 
+    def delete_messages(self, message_ids: list[int]) -> int:
+        """Delete these messages. Returns how many were removed."""
+        ids = list(dict.fromkeys(message_ids))
+        if not ids:
+            return 0
+        with self.Session.begin() as s:
+            return s.execute(delete(Message).where(Message.message_id.in_(ids))).rowcount or 0
+
+    def delete_messages_by_author(self, user_id: int) -> int:
+        """Every stored message by this user (bot replies to them stay). Returns how many were removed."""
+        with self.Session() as s:
+            ids = list(s.scalars(select(Message.message_id).where(Message.author_id == user_id)))
+        removed = 0
+        for k in range(0, len(ids), 500):   # keep each IN (...) list small for every database
+            removed += self.delete_messages(ids[k:k + 500])
+        return removed
+
     def update_content(self, message_id: int, content: str) -> None:
         with self.Session.begin() as s:
             s.execute(update(Message).where(Message.message_id == message_id).values(content=content))
