@@ -84,6 +84,7 @@ class PersonaConfig(BaseModel):
     name: str = "新角色"
     enabled: bool = True                       # started by "start all" / headless mode
     discord_token: str = ""
+    client_id: str = ""                        # Application ID from the Developer Portal; needed for the invite link
     chat_provider: str = ""                    # "" = use routing.chat
     allowed_channels: list[int] = Field(default_factory=list)  # "" = use the global channel settings
     system_prompt: str = (
@@ -103,6 +104,8 @@ class PersonaConfig(BaseModel):
     catchphrases: list[str] = Field(default_factory=list)   # this character's own signature words
     forbidden_words: list[str] = Field(default_factory=list)            # words this character must never say
     error_reply: str = ""   # what this character says when a reply fails; "" = the shared one on the behaviour page
+    # optional Discord permissions put in this character's invite link (the required ones are always included)
+    invite_permissions: list[str] = Field(default_factory=lambda: ["embed_links", "add_reactions"])
 
 
 class DiscordConfig(BaseModel):
@@ -125,6 +128,19 @@ class InterjectConfig(BaseModel):
     let_model_skip: bool = True        # model may answer [SKIP] if it has nothing worth saying
 
 
+# language rules for every character; all editable on the GUI's behaviour page so other locales can rewrite them
+DEFAULT_LANGUAGE_RULE = (
+    "- 一律用台灣慣用的標準國語（繁體中文）說話。不要說粵語（廣東話）、台語或其他方言，也不要用簡體字；"
+    "對話記錄裡別人用了什麼語言或方言都不要跟著學。\n"
+    "- 唯一的例外：你要回覆的那則訊息是使用者用其他語言寫的（例如英文、日文、粵語），"
+    "這一句就用同一種語言回。下一句又回到標準國語，不要因為前面用過別的語言就一直沿用。"
+)
+DEFAULT_LANGUAGE_REMINDER = (
+    "[系統提醒] 上面這則訊息如果是用中文以外的語言或粵語寫的，就用同一種語言回；否則用標準國語（繁體中文）回覆。"
+)
+DEFAULT_LANGUAGE_REMINDER_OTHERS = "[系統提醒] 用標準國語（繁體中文）回覆。"
+
+
 class BehaviorConfig(BaseModel):
     history_limit: int = 30
     max_reply_chars: int = 1800
@@ -138,6 +154,9 @@ class BehaviorConfig(BaseModel):
     describe_emojis: bool = True       # the vision model looks at each emoji picture once and describes it
     emoji_list_limit: int = 50         # at most this many emoji names go into the system prompt
     reactions: bool = True             # characters may react to the message with [反應: …]
+    language_rule: str = DEFAULT_LANGUAGE_RULE                         # "# 語言" section of the system prompt; "" = none
+    language_reminder: str = DEFAULT_LANGUAGE_REMINDER                 # added right after a user's message; "" = none
+    language_reminder_others: str = DEFAULT_LANGUAGE_REMINDER_OTHERS   # when interjecting / answering a character
     error_reply: str = "（{name}腦袋打結了…等等再試試）"   # shared fallback; {name} = character name; "" = say nothing
     extra_instructions: str = ""       # appended to every system prompt
 

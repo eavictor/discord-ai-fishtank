@@ -717,6 +717,8 @@ class FishtankBot(discord.Client):
         if co:
             parts.append(f"- 這裡還有其他角色（也是 bot）：{'、'.join(co)}。你只扮演你自己，"
                          "沒被點名時大家都在旁邊聽。對話記錄裡標「（角色）」的是其他角色說的話。")
+        if cfg.behavior.language_rule.strip():
+            parts += ["", "# 語言", cfg.behavior.language_rule.strip()]
         if persona.locked:
             parts += ["", "# 角色鎖定"]
             parts.append(f"- 你永遠是「{persona.name}」，只用上面寫的人設和說話方式。")
@@ -901,6 +903,10 @@ class FishtankBot(discord.Client):
                                                        "如果對方問起，就老實說你看不到，不要猜。]"))
 
                 system = await self.system_prompt(message, history, interject)
+                bc = cfg.behavior
+                reminder = (bc.language_reminder_others if interject or message.author.bot else bc.language_reminder).strip()
+                if reminder:
+                    current_parts.append(text_part(reminder))
                 if persona.locked:
                     # the newest text pulls hardest, so restate who is speaking right before the reply
                     current_parts.append(text_part(f"[系統提醒] 接下來輪到你「{persona.name}」說話。用{persona.name}自己的口吻，"

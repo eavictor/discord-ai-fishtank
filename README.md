@@ -144,7 +144,7 @@ Chinese names match the "Bot Permissions" checklist on the Developer Portal's Bo
 | 一般權限 General | 檢視頻道 | View Channels | ✅ 必要 | 看到頻道、收到裡面的訊息 | See the channel and receive its messages |
 | 一般權限 General | 管理者 | Administrator | ❌ 不要勾 | — | Don't grant it |
 | 文字權限 Text | 傳送訊息 | Send Messages | ✅ 必要 | 在頻道裡回話、顯示「正在輸入…」 | Reply in channels and show the typing indicator |
-| 文字權限 Text | 在討論串中傳送訊息 | Send Messages in Threads | ✅ 必要（要在討論串裡聊天時） | 在討論串裡回話 | Reply inside threads |
+| 文字權限 Text | 在討論串中傳送訊息 | Send Messages in Threads | ⭕ 選用 | 在討論串裡回話；不勾的話角色在討論串裡沒辦法回話 | Reply inside threads; without it characters can't reply in threads |
 | 文字權限 Text | 讀取訊息歷史記錄 | Read Message History | ✅ 必要 | 讀最近的對話當上下文、讀被回覆的那則訊息、用「回覆」功能回話 | Read recent messages as context, fetch the message being replied to, and reply to messages |
 | 文字權限 Text | 嵌入連結 | Embed Links | ⭕ 選用 | 角色貼出的網址會顯示預覽 | Show previews for links the character posts |
 | 文字權限 Text | 附加檔案 | Attach Files | ❌ 不需要 | 角色只傳文字 | Characters only send text |
@@ -153,8 +153,8 @@ Chinese names match the "Bot Permissions" checklist on the Developer Portal's Bo
 | 文字權限 Text | 提及所有人 | Mention Everyone | ❌ 不需要 | 程式關掉了所有大範圍標記，最多只 ping 被回覆的人 | Mass mentions are disabled in code; at most the person being replied to is pinged |
 | 語音權限 Voice | （全部） | (all) | ❌ 不需要 | 角色不進語音頻道 | Characters don't join voice channels |
 
-其他沒列出的權限都不用勾。只勾 4 個必要權限時，「權限整數」是 `274877975552`；再加「嵌入連結」是 `274877991936`；再加「新增反應」是 `274877992000`。
-Leave every other box unchecked. With just the 4 required permissions the permissions integer is `274877975552`; adding Embed Links makes it `274877991936`, and adding Add Reactions too makes it `274877992000`.
+其他沒列出的權限都不用勾。只勾 3 個必要權限時，「權限整數」是 `68608`；每勾一個選用權限就加上它的數值：「在討論串中傳送訊息」`274877906944`、「嵌入連結」`16384`、「新增反應」`64`。全部勾起來是 `274877992000`。
+Leave every other box unchecked. With just the 3 required permissions the permissions integer is `68608`; add each optional permission's value: Send Messages in Threads `274877906944`, Embed Links `16384`, Add Reactions `64`. With everything checked it is `274877992000`.
 
 沒有「檢視頻道」或「傳送訊息」權限的頻道，角色會自動略過，不會報錯。
 Channels where the bot lacks View Channels or Send Messages are skipped silently.

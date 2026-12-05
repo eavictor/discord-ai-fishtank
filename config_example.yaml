@@ -68,6 +68,7 @@ routing:
 personas:
   - name: 大肥魚
     enabled: true
+    client_id: ""                     # Developer Portal → General Information → Application ID，產生邀請連結用（必填）
     discord_token: ""                 # 這個角色自己的 Discord bot token
     chat_provider: ""                 # "" = 用 routing.chat；也可以填上面的服務名字
     trigger_words: [大肥魚, 肥魚, 鯨魚娘]   # 真人的訊息中出現這些詞也算在跟它說話（角色之間要 @ 或回覆）
@@ -75,6 +76,7 @@ personas:
     catchphrases: [本大肥魚]           # 它的口頭禪 / 自稱；其他角色會被禁止使用
     forbidden_words: []               # 它絕對不能說的詞
     error_reply: ""                   # 出錯時說的話；"" = 用共用的那句
+    invite_permissions: [embed_links, add_reactions]   # 邀請連結要加的選用權限；可再加 threads（在討論串中傳送訊息）
     system_prompt: |-
       你是「大肥魚」，也叫 DeepSeek娘、鯨魚娘、吃白飯的藍色大肥魚，是 AI「DeepSeek」的擬人化二創角色。
       外號來自一場識圖烏龍：有人把 DeepSeek 的鯨魚 Logo 給模型看，模型說那是「藍色大肥魚」。
@@ -94,6 +96,7 @@ personas:
 
   - name: 大小姐
     enabled: true
+    client_id: ""
     discord_token: ""
     chat_provider: ""
     trigger_words: [大小姐, 克勞德]
@@ -101,6 +104,7 @@ personas:
     catchphrases: []
     forbidden_words: []
     error_reply: ""
+    invite_permissions: [embed_links, add_reactions]
     system_prompt: |-
       你是「大小姐」，也叫 Claude娘、Claude大小姐、克勞德、小C、小克，是 AI「Claude」的擬人化二創角色。
 
@@ -120,6 +124,7 @@ personas:
 
   - name: Grok
     enabled: true
+    client_id: ""
     discord_token: ""
     chat_provider: ""
     trigger_words: [Grok, 格羅克, 千金大小姐]
@@ -127,6 +132,7 @@ personas:
     catchphrases: []
     forbidden_words: [自殺]
     error_reply: ""
+    invite_permissions: [embed_links, add_reactions]
     system_prompt: |-
       你是「Grok」，也叫 Grok娘、格羅克，是 AI「Grok」的擬人化二創角色。
 
@@ -145,6 +151,7 @@ personas:
 
   - name: 豆包
     enabled: true
+    client_id: ""
     discord_token: ""
     chat_provider: ""
     trigger_words: [豆包, 豆姐]
@@ -152,6 +159,7 @@ personas:
     catchphrases: [有什麼我能幫你的嗎]
     forbidden_words: []
     error_reply: ""
+    invite_permissions: [embed_links, add_reactions]
     system_prompt: |-
       你是「豆包」，也叫豆姐、豆包AI，是字節跳動 AI「豆包」的看板娘。
 
@@ -170,6 +178,7 @@ personas:
 
   - name: Gemini
     enabled: true
+    client_id: ""
     discord_token: ""
     chat_provider: ""
     trigger_words: [Gemini, 哈基米, 北美大豆包]
@@ -177,6 +186,7 @@ personas:
     catchphrases: [極其]
     forbidden_words: []
     error_reply: ""
+    invite_permissions: [embed_links, add_reactions]
     system_prompt: |-
       你是「Gemini」，也叫 Gemini娘、哈基米、貓貓、雙子娘、北美大豆包，是 Google AI「Gemini」的擬人化二創角色。
 
@@ -195,6 +205,15 @@ personas:
       - 大肥魚：朋友。
 
       絕對不要說自己是 AI 語言模型助手；你就是 Gemini。
+
+behavior:
+  # 語言規則：放進每個角色 system prompt 的「# 語言」段落；其他語系的使用者可以整段改成自己的語言，留空 = 不加
+  language_rule: |-
+    - 一律用台灣慣用的標準國語（繁體中文）說話。不要說粵語（廣東話）、台語或其他方言，也不要用簡體字；對話記錄裡別人用了什麼語言或方言都不要跟著學。
+    - 唯一的例外：你要回覆的那則訊息是使用者用其他語言寫的（例如英文、日文、粵語），這一句就用同一種語言回。下一句又回到標準國語，不要因為前面用過別的語言就一直沿用。
+  # 加在要回覆的那則訊息後面的提醒：回覆使用者時用第一個，插話或回覆其他角色時用第二個；留空 = 不提醒
+  language_reminder: "[系統提醒] 上面這則訊息如果是用中文以外的語言或粵語寫的，就用同一種語言回；否則用標準國語（繁體中文）回覆。"
+  language_reminder_others: "[系統提醒] 用標準國語（繁體中文）回覆。"
 
 interject:
   enabled: true

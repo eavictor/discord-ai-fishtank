@@ -16,12 +16,12 @@ from PySide6.QtGui import QAction, QCursor, QFont, QKeySequence, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QGroupBox, QHBoxLayout,
     QFileDialog, QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
-    QSizePolicy, QSpinBox, QTimeEdit, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+    QScrollArea, QSizePolicy, QSpinBox, QTimeEdit, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from bot import next_scheduled_time, update_memories
 from log_setup import setup_logging
-from config import AppConfig, PersonaConfig, ProviderConfig, load_config, new_persona_id, save_config
+from config import AppConfig, BehaviorConfig, PersonaConfig, ProviderConfig, load_config, new_persona_id, save_config
 from llm import LLMClient, LLMPool, strip_think, text_part
 from runner import AsyncJob, BotRunner, FutureBridge
 from memory_export import ImportError_, export_memories, load_json
@@ -59,6 +59,23 @@ def text_to_ids(text: str) -> list[int]:
     return out
 
 
+# Discord permission bits for the invite link (same as README's permission table)
+REQUIRED_PERMS = (1 << 10) | (1 << 11) | (1 << 16)   # View Channels, Send Messages, Read Message History
+OPTIONAL_PERMS = (   # (config key, name as the Discord portal shows it, bit)
+    ("threads", "在討論串中傳送訊息", 1 << 38),
+    ("embed_links", "嵌入連結", 1 << 14),
+    ("add_reactions", "新增反應", 1 << 6),
+)
+
+
+def invite_permissions(optional: list[str]) -> int:
+    return REQUIRED_PERMS | sum(bit for key, _, bit in OPTIONAL_PERMS if key in optional)
+
+
+def invite_url(client_id: int, permissions: int) -> str:
+    return f"https://discord.com/oauth2/authorize?client_id={client_id}&permissions={permissions}&scope=bot"
+
+
 def spin(lo: int, hi: int, step: int = 1, suffix: str = "") -> QSpinBox:
     w = QSpinBox()
     w.setRange(lo, hi)
@@ -90,6 +107,15 @@ def secret_field() -> tuple[QWidget, QLineEdit]:
     lay.addWidget(show)
     box.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
     return box, edit
+
+
+def scrolled(page: QWidget) -> QScrollArea:
+    """Let a settings page scroll instead of forcing the whole window wider / taller than the screen."""
+    area = QScrollArea()
+    area.setWidget(page)
+    area.setWidgetResizable(True)
+    area.setFrameShape(QScrollArea.NoFrame)
+    return area
 
 
 def mono(widget: QPlainTextEdit) -> QPlainTextEdit:
@@ -124,18 +150,18 @@ class MainWindow(QMainWindow):
         self._status: dict[str, str] = {}   # persona id -> last status
 
         self.setWindowTitle(f"Discord AI 魚缸 — {config_path.resolve()}")
-        self.resize(1100, 780)
-
         self.tabs = QTabWidget()
-        self.tabs.addTab(self._build_run_tab(), "執行")
-        self.tabs.addTab(self._build_discord_tab(), "Discord")
-        self.tabs.addTab(self._build_provider_tab(), "AI 服務")
-        self.tabs.addTab(self._build_routing_tab(), "模型分配 / 語音")
-        self.tabs.addTab(self._build_persona_tab(), "角色")
-        self.tabs.addTab(self._build_behavior_tab(), "行為 / 插話")
-        self.tabs.addTab(self._build_memory_tab(), "記憶")
-        self.tabs.addTab(self._build_user_memory_tab(), "使用者記憶")
-        self.tabs.addTab(self._build_web_tab(), "網路搜尋")
+        self.tabs.setUsesScrollButtons(True)
+        for page, title in ((self._build_run_tab(), "執行"),
+                            (self._build_discord_tab(), "Discord"),
+                            (self._build_provider_tab(), "AI 服務"),
+                            (self._build_routing_tab(), "模型分配 / 語音"),
+                            (self._build_persona_tab(), "角色"),
+                            (self._build_behavior_tab(), "行為 / 插話"),
+                            (self._build_memory_tab(), "記憶"),
+                            (self._build_user_memory_tab(), "使用者記憶"),
+                            (self._build_web_tab(), "網路搜尋")):
+            self.tabs.addTab(scrolled(page), title)
         self.tabs.currentChanged.connect(self._on_tab_changed)
 
         save_btn = QPushButton("💾 儲存設定")
@@ -152,6 +178,9 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.tabs, 1)
         lay.addLayout(bottom)
         self.setCentralWidget(central)
+        # open at a comfortable size, but never bigger than the screen (pages scroll when it is small)
+        avail = self.screen().availableGeometry()
+        self.resize(min(1200, avail.width() - 40), min(820, avail.height() - 60))
 
         save_act = QAction(self)
         save_act.setShortcut(QKeySequence.Save)
@@ -631,8 +660,36 @@ class MainWindow(QMainWindow):
         form.addRow("角色名稱", self.a_name)
         self.a_enabled = QCheckBox("啟用（「啟動所有已啟用的角色」與 --headless 會啟動它）")
         form.addRow("", self.a_enabled)
+        self.a_client_id = QLineEdit()
+        self.a_client_id.setPlaceholderText("Developer Portal → General Information → Application ID（必填，產生邀請連結用）")
+        self.a_client_id.textChanged.connect(self._update_invite)
+        form.addRow("Client ID", self.a_client_id)
         box, self.a_token = secret_field()
         form.addRow("Discord bot token", box)
+        self.a_token.textChanged.connect(self._update_invite)
+        perm_box = QWidget()
+        perm_lay = QHBoxLayout(perm_box)
+        perm_lay.setContentsMargins(0, 0, 0, 0)
+        self.a_perms: dict[str, QCheckBox] = {}
+        for key, label, _ in OPTIONAL_PERMS:
+            cb = QCheckBox(label)
+            cb.toggled.connect(self._update_invite)
+            perm_lay.addWidget(cb)
+            self.a_perms[key] = cb
+        perm_lay.addStretch(1)
+        form.addRow("Bot 權限（選用）", perm_box)
+        invite_box = QWidget()
+        invite_lay = QHBoxLayout(invite_box)
+        invite_lay.setContentsMargins(0, 0, 0, 0)
+        self.a_invite = QLineEdit()
+        self.a_invite.setReadOnly(True)
+        self.a_invite_copy = QPushButton("複製")
+        self.a_invite_copy.clicked.connect(lambda: QApplication.clipboard().setText(self.a_invite.text()))
+        invite_lay.addWidget(self.a_invite, 1)
+        invite_lay.addWidget(self.a_invite_copy)
+        form.addRow("邀請連結", invite_box)
+        self.a_perm_hint = hint("")
+        form.addRow("", self.a_perm_hint)
         self.a_provider = QComboBox()
         form.addRow("對話模型", self.a_provider)
         self.a_channels = QLineEdit()
@@ -663,6 +720,12 @@ class MainWindow(QMainWindow):
         self.a_form = right
         return w
 
+    def _reset_language(self) -> None:
+        d = BehaviorConfig()
+        self.b_lang_rule.setPlainText(d.language_rule)
+        self.b_lang_remind.setPlainText(d.language_reminder)
+        self.b_lang_remind_others.setPlainText(d.language_reminder_others)
+
     def _persona_from_form(self) -> PersonaConfig:
         pid = self._personas[self._pers_idx].id if 0 <= self._pers_idx < len(self._personas) else new_persona_id()
         return PersonaConfig(
@@ -670,6 +733,7 @@ class MainWindow(QMainWindow):
             name=self.a_name.text().strip() or "未命名",
             enabled=self.a_enabled.isChecked(),
             discord_token=self.a_token.text().strip(),
+            client_id=self.a_client_id.text().strip(),
             chat_provider=self.a_provider.currentData() or "",
             allowed_channels=text_to_ids(self.a_channels.text()),
             system_prompt=self.a_prompt.toPlainText(),
@@ -677,7 +741,8 @@ class MainWindow(QMainWindow):
             locked=self.a_locked.isChecked(),
             error_reply=self.a_error.text().strip(),
             catchphrases=[t.strip() for t in self.a_catch.text().replace("，", ",").replace("、", ",").split(",") if t.strip()],
-            forbidden_words=[t.strip() for t in self.a_forbid.text().replace("，", ",").replace("、", ",").split(",") if t.strip()])
+            forbidden_words=[t.strip() for t in self.a_forbid.text().replace("，", ",").replace("、", ",").split(",") if t.strip()],
+            invite_permissions=[key for key, cb in self.a_perms.items() if cb.isChecked()])
 
     def _persona_to_form(self, p: PersonaConfig | None) -> None:
         self.a_form.setEnabled(p is not None)
@@ -685,6 +750,7 @@ class MainWindow(QMainWindow):
         self.a_name.setText(p.name)
         self.a_enabled.setChecked(p.enabled)
         self.a_token.setText(p.discord_token)
+        self.a_client_id.setText(p.client_id)
         self._set_combo_data(self.a_provider, p.chat_provider)
         self.a_channels.setText(ids_to_text(p.allowed_channels))
         self.a_prompt.setPlainText(p.system_prompt)
@@ -693,6 +759,26 @@ class MainWindow(QMainWindow):
         self.a_error.setText(p.error_reply)
         self.a_catch.setText(", ".join(p.catchphrases))
         self.a_forbid.setText(", ".join(p.forbidden_words))
+        for key, cb in self.a_perms.items():
+            cb.blockSignals(True)
+            cb.setChecked(key in p.invite_permissions)
+            cb.blockSignals(False)
+        self._update_invite()
+
+    def _update_invite(self) -> None:
+        perms = invite_permissions([key for key, cb in self.a_perms.items() if cb.isChecked()])
+        typed = self.a_client_id.text().strip()
+        client_id = int(typed) if typed.isdigit() and 15 <= len(typed) <= 25 else None
+        source = "Client ID 格式不對：應該是 17～20 位數字。" if typed and client_id is None else ""
+        ready = client_id is not None and bool(self.a_token.text().strip())
+        self.a_invite.setText(invite_url(client_id, perms) if ready else "")
+        self.a_invite.setPlaceholderText("Client ID 和 Discord bot token 都填了，才會產生這個角色的邀請連結")
+        self.a_invite_copy.setEnabled(ready)
+        self.a_perm_hint.setText(
+            source +
+            f"必要權限（檢視頻道、傳送訊息、讀取訊息歷史記錄）一定會包含；權限整數 {perms}。"
+            "用這個連結把 bot 加進伺服器。已經在伺服器裡的 bot 改了勾選，要用新連結再授權一次，"
+            "或直接到伺服器設定改它的身分組。")
 
     def _commit_persona(self) -> None:
         if 0 <= self._pers_idx < len(self._personas):
@@ -788,6 +874,30 @@ class MainWindow(QMainWindow):
         f.addRow("額外指示", self.b_extra)
         lay.addWidget(g, 1)
 
+        g3 = QGroupBox("語言")
+        f3 = QFormLayout(g3)
+        self.b_lang_rule = QPlainTextEdit()
+        self.b_lang_rule.setPlaceholderText("留空 = 不加語言規則")
+        f3.addRow("語言規則", self.b_lang_rule)
+        self.b_lang_remind = QPlainTextEdit()
+        self.b_lang_remind.setMaximumHeight(80)
+        self.b_lang_remind.setPlaceholderText("留空 = 不提醒")
+        f3.addRow("回覆使用者前的提醒", self.b_lang_remind)
+        self.b_lang_remind_others = QPlainTextEdit()
+        self.b_lang_remind_others.setMaximumHeight(80)
+        self.b_lang_remind_others.setPlaceholderText("留空 = 不提醒")
+        f3.addRow("插話、回覆角色前的提醒", self.b_lang_remind_others)
+        lang_reset = QPushButton("恢復預設")
+        lang_reset.clicked.connect(self._reset_language)
+        f3.addRow("", lang_reset)
+        f3.addRow(hint("預設：平常一律用標準國語；使用者用其他語言發問時，只有回那一句時用同一種語言，下一句就回到國語。"
+                       "角色之間、插話時都用國語。\n"
+                       "「語言規則」會放進每個角色的 system prompt（「# 語言」段落）。兩個提醒會加在要回覆的那則訊息後面，"
+                       "離模型最近、最有效：回覆使用者時用第一個；插話或回覆其他角色時用第二個。\n"
+                       "其他語系的人可以把這三段裡的「標準國語」換成自己平常要用的語言。"))
+        side = QVBoxLayout()   # 語言 and 插話 share the second column so the page isn't three boxes wide
+        side.addWidget(g3, 1)
+
         g2 = QGroupBox("沒人找它時的插話")
         f2 = QFormLayout(g2)
         self.i_enabled = QCheckBox("啟用插話")
@@ -807,7 +917,8 @@ class MainWindow(QMainWindow):
         f2.addRow(hint("被 @、被回覆、私訊時一定會回覆；只提到呼叫關鍵字時，由關鍵字最先出現的那個角色回覆"
                        "（只看真人的訊息，角色之間要 @ 或回覆才會對話）。\n"
                        "插話只會在「多久沒人跟它聊」的時間過後、冷卻結束、而且頻道累積足夠新訊息時，依機率觸發。"))
-        lay.addWidget(g2, 1)
+        side.addWidget(g2)
+        lay.addLayout(side, 1)
         return w
 
     # ======================================================== web tab ====
@@ -1777,6 +1888,9 @@ class MainWindow(QMainWindow):
         self.b_emoji_desc.setChecked(b.describe_emojis)
         self.b_emoji_limit.setValue(b.emoji_list_limit)
         self.b_react.setChecked(b.reactions)
+        self.b_lang_rule.setPlainText(b.language_rule)
+        self.b_lang_remind.setPlainText(b.language_reminder)
+        self.b_lang_remind_others.setPlainText(b.language_reminder_others)
         self.b_error.setText(b.error_reply)
         self.b_extra.setPlainText(b.extra_instructions)
 
@@ -1894,6 +2008,9 @@ class MainWindow(QMainWindow):
                     "describe_emojis": self.b_emoji_desc.isChecked(),
                     "emoji_list_limit": self.b_emoji_limit.value(),
                     "reactions": self.b_react.isChecked(),
+                    "language_rule": self.b_lang_rule.toPlainText().strip(),
+                    "language_reminder": self.b_lang_remind.toPlainText().strip(),
+                    "language_reminder_others": self.b_lang_remind_others.toPlainText().strip(),
                     "error_reply": self.b_error.text(),
                     "extra_instructions": self.b_extra.toPlainText(),
                 },
