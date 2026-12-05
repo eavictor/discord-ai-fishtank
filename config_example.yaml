@@ -9,6 +9,7 @@
 discord:
   allowed_channels: []        # 留空 = 所有看得到的頻道；填頻道 ID 限制範圍
   ignored_channels: []
+  ignored_users: []           # 所有角色都不理的 Discord 使用者 ID（不回覆、不插話）
   respond_in_dm: true
   allow_character_chat: true  # 角色之間被點名 / 回覆時可以互相對話
   character_chain_limit: 3    # 頻道最後連續幾則都是 bot 時，就不再互相回應
@@ -207,6 +208,10 @@ personas:
       絕對不要說自己是 AI 語言模型助手；你就是 Gemini。
 
 behavior:
+  new_user_limit_count: 0      # 新使用者第一次說話時套用的呼叫次數上限；0 = 不限。現有使用者不受影響
+  new_user_limit_unit: minute  # 上限的時間單位：minute（分鐘）/ hour（小時）/ day（天）
+  new_user_limit_scope: character   # character = 每個角色分開算；all = 所有角色合起來算
+  limit_reply: "（{name}被叫太多次了，休息一下再來找我吧）"   # 使用者超過呼叫次數上限時回一次；"" = 安靜不回。上限在 GUI「使用者限制 / 記憶」頁設定
   # 語言規則：放進每個角色 system prompt 的「# 語言」段落；其他語系的使用者可以整段改成自己的語言，留空 = 不加
   language_rule: |-
     - 一律用台灣慣用的標準國語（繁體中文）說話。不要說粵語（廣東話）、台語或其他方言，也不要用簡體字；對話記錄裡別人用了什麼語言或方言都不要跟著學。

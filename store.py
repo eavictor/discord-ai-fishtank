@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import json
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -34,6 +35,11 @@ from sqlalchemy.dialects import mysql
 from sqlalchemy.engine import URL, Engine, make_url
 from sqlalchemy.exc import IntegrityError, NoSuchModuleError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+
+
+# time units a per-user call limit can count over, in seconds
+LIMIT_UNITS = {"minute": 60, "hour": 3600, "day": 86400}
+LIMIT_UNIT_NAMES = {"minute": "分鐘", "hour": "小時", "day": "天"}
 
 
 class Base(DeclarativeBase):
@@ -515,6 +521,99 @@ class Store:
                 s.add(AppState(key=key, value=value))
             else:
                 row.value = value
+
+    # ---- per-user call limits (app_state "limit:<user id>"; no entry = no limit) ----------------
+    @staticmethod
+    def _limit_from(raw: str | None) -> dict | None:
+        try:
+            d = json.loads(raw or "")
+            count = max(0, int(d.get("count") or 0))
+        except (ValueError, TypeError, AttributeError):
+            return None
+        if not count:
+            return None
+        return {"count": count, "unit": d.get("unit") if d.get("unit") in LIMIT_UNITS else "minute",
+                "scope": "all" if d.get("scope") == "all" else "character"}
+
+    def get_user_limit(self, user_id: int) -> dict | None:
+        """{"count", "unit": "minute" | "hour" | "day", "scope": "character" | "all"}, or None = no limit."""
+        return self._limit_from(self.get_state(f"limit:{user_id}"))
+
+    def set_user_limit(self, user_id: int, count: int, unit: str, scope: str) -> None:
+        """At most `count` calls per `unit`. 0 is kept as an explicit "no limit", so the new-user default
+        never lands on someone an admin already decided about."""
+        self.set_state(f"limit:{user_id}", json.dumps({"count": max(0, count),
+                                                        "unit": unit if unit in LIMIT_UNITS else "minute",
+                                                        "scope": "all" if scope == "all" else "character"}))
+
+    # ---- nickname history (app_state "names:<user id>": [{"name", "since"}], oldest first) ----------
+    def _names_from_log(self, s, user_id: int) -> list[dict]:
+        """The nickname timeline as far as the stored messages tell it."""
+        out: list[dict] = []
+        for name, at in s.execute(select(Message.author_name, Message.created_at)
+                                  .where(Message.author_id == user_id).order_by(Message.message_id)).all():
+            if name and (not out or out[-1]["name"] != name):
+                out.append({"name": name, "since": at})
+        return out
+
+    def name_history(self, user_id: int) -> list[dict]:
+        """Every nickname this user has gone by, oldest first: [{"name", "since" (timestamp or None)}]."""
+        try:
+            stored = json.loads(self.get_state(f"names:{user_id}") or "[]")
+        except ValueError:
+            stored = []
+        if stored:
+            return stored
+        with self.Session() as s:
+            return self._names_from_log(s, user_id)
+
+    def note_user_name(self, user_id: int, name: str, at: float) -> str | None:
+        """Record the name a user is going by now. On a new nickname the history gets an entry and their memory
+        and notes take the new name; returns the previous name then, otherwise None."""
+        name = (name or "").strip()
+        if not name:
+            return None
+        history = self.name_history(user_id)
+        previous = history[-1]["name"] if history else None
+        if previous == name:
+            if history and self.get_state(f"names:{user_id}") is None:
+                self.set_state(f"names:{user_id}", json.dumps(history, ensure_ascii=False))   # keep what the log knew
+            return None
+        history.append({"name": name, "since": at})
+        self.set_state(f"names:{user_id}", json.dumps(history, ensure_ascii=False))
+        if previous is not None:
+            with self.Session.begin() as s:
+                s.execute(update(UserMemory).where(UserMemory.user_id == user_id).values(user_name=name))
+                s.execute(update(MemoryNote).where(MemoryNote.user_id == user_id).values(user_name=name))
+        return previous
+
+    def apply_new_user_limit(self, user_id: int, count: int, unit: str, scope: str) -> bool:
+        """Give a first-time user the default limit. Someone with stored messages or a limit of their own
+        (even "no limit") is not new. Returns True when the default was applied."""
+        key = f"limit:{user_id}"
+        with self.Session() as s:
+            if s.get(AppState, key) is not None:
+                return False
+            if s.scalar(select(Message.message_id).where(Message.author_id == user_id).limit(1)) is not None:
+                return False
+        self.set_user_limit(user_id, count, unit, scope)
+        return True
+
+    def all_user_limits(self) -> dict[int, dict]:
+        with self.Session() as s:
+            rows = s.execute(select(AppState.key, AppState.value).where(AppState.key.like("limit:%"))).all()
+        out = {}
+        for key, value in rows:
+            uid, lim = key.split(":", 1)[1], self._limit_from(value)
+            if uid.isdigit() and lim:
+                out[int(uid)] = lim
+        return out
+
+    def memories_over(self, max_chars: int) -> list[tuple[int, str]]:
+        """(user_id, name) of everyone whose memory is longer than `max_chars`."""
+        with self.Session() as s:
+            return [(m.user_id, m.user_name or str(m.user_id)) for m in s.scalars(select(UserMemory)).all()
+                    if len(m.memory or "") > max_chars]
 
     def users_with_pending(self) -> list[tuple[int, str, int, int]]:
         """(user_id, latest name, unmerged messages, unmerged notes) for everyone with something to merge."""

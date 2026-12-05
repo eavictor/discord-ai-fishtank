@@ -111,6 +111,7 @@ class PersonaConfig(BaseModel):
 class DiscordConfig(BaseModel):
     allowed_channels: list[int] = Field(default_factory=list)  # empty = all channels
     ignored_channels: list[int] = Field(default_factory=list)
+    ignored_users: list[int] = Field(default_factory=list)     # Discord user ids no character answers
     respond_in_dm: bool = True
     ignore_bots: bool = True              # ignore bots that are not characters of this app
     mention_author_on_reply: bool = True
@@ -154,6 +155,11 @@ class BehaviorConfig(BaseModel):
     describe_emojis: bool = True       # the vision model looks at each emoji picture once and describes it
     emoji_list_limit: int = 50         # at most this many emoji names go into the system prompt
     reactions: bool = True             # characters may react to the message with [反應: …]
+    limit_reply: str = "（{name}被叫太多次了，休息一下再來找我吧）"   # said once when a user hits their call limit; "" = stay quiet
+    # call limit copied to a user the first time they ever talk (0 = no limit); later changes don't touch them
+    new_user_limit_count: int = 0
+    new_user_limit_unit: str = "minute"     # minute / hour / day
+    new_user_limit_scope: str = "character"  # character = counted per character; all = all characters together
     language_rule: str = DEFAULT_LANGUAGE_RULE                         # "# 語言" section of the system prompt; "" = none
     language_reminder: str = DEFAULT_LANGUAGE_REMINDER                 # added right after a user's message; "" = none
     language_reminder_others: str = DEFAULT_LANGUAGE_REMINDER_OTHERS   # when interjecting / answering a character
@@ -168,7 +174,7 @@ class MemoryConfig(BaseModel):
     realtime_notes: bool = True       # characters may write notes mid-conversation with the `remember` tool
     force_traditional: bool = True    # merged memory still in Simplified Chinese -> ask the model to convert it
     max_note_chars: int = 200
-    max_memory_chars: int = 1500
+    max_memory_chars: int = 2000
     include_others: int = 3            # also inject memories of N other recent speakers
     batch_messages: int = 200          # messages per merge step; bigger backlogs are merged in several steps
     update_prompt: str = (
@@ -183,6 +189,15 @@ class MemoryConfig(BaseModel):
         "只記錄關於這位使用者的資訊，不要記其他人的隱私細節。用繁體中文條列，總長不超過 {max_chars} 字。"
         "只輸出筆記本身，不要任何前言。\n\n"
         "## 目前的記憶\n{memory}\n\n## 新訊息\n{messages}"
+    )
+    compress_prompt: str = (
+        "下面是 Discord 群組裡角色們（{characters}）對使用者「{user}」的共同記憶筆記，"
+        "目前 {length} 字，超過上限 {max_chars} 字。\n"
+        "請把它精簡到不超過 {max_chars} 字，可以適度遺忘：先合併重複的內容、把句子寫短，"
+        "還是太長就刪掉不重要的事（瑣碎的閒聊、一次性的小事、已經過時的近況、細節性的舉例）。"
+        "暱稱、重要事件、和各個角色的關係、還沒完成的約定與承諾優先保留，約定要保留是跟哪個角色。"
+        "不要加入原本沒有的內容。用繁體中文條列，只輸出筆記本身，不要任何前言。\n\n"
+        "## 目前的記憶\n{memory}"
     )
 
 
@@ -252,6 +267,12 @@ def _migrate(data: dict) -> dict:
     * an unedited old default memory prompt -> the current default
     * the old error reply that hard-coded 大肥魚 -> the {name} template
     """
+    # ignored users used to be set per character; now they apply to every character
+    moved = [u for p in data.get("personas") or [] for u in (p.pop("ignored_users", None) or [])]
+    if moved:
+        discord_cfg = data.setdefault("discord", {}) or {}
+        data["discord"] = discord_cfg
+        discord_cfg["ignored_users"] = list(dict.fromkeys([*(discord_cfg.get("ignored_users") or []), *moved]))
     behavior = data.get("behavior") or {}
     if behavior.get("error_reply") in _OLD_DEFAULT_ERROR_REPLIES:
         behavior.pop("error_reply")

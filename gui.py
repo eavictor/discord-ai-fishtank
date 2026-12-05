@@ -25,7 +25,7 @@ from config import AppConfig, BehaviorConfig, PersonaConfig, ProviderConfig, loa
 from llm import LLMClient, LLMPool, strip_think, text_part
 from runner import AsyncJob, BotRunner, FutureBridge
 from memory_export import ImportError_, export_memories, load_json
-from store import BACKENDS, Store, build_url, explain_db_error, normalize_url, parse_url, safe_url
+from store import BACKENDS, LIMIT_UNIT_NAMES, Store, build_url, explain_db_error, normalize_url, parse_url, safe_url
 
 log = logging.getLogger("fishtank.gui")
 
@@ -52,7 +52,7 @@ def ids_to_text(ids: list[int]) -> str:
 
 def text_to_ids(text: str) -> list[int]:
     out = []
-    for tok in text.replace("\n", ",").replace(" ", ",").split(","):
+    for tok in text.replace("\n", ",").replace(" ", ",").replace("，", ",").replace("、", ",").split(","):
         tok = tok.strip()
         if tok.isdigit():
             out.append(int(tok))
@@ -159,7 +159,7 @@ class MainWindow(QMainWindow):
                             (self._build_persona_tab(), "角色"),
                             (self._build_behavior_tab(), "行為 / 插話"),
                             (self._build_memory_tab(), "記憶"),
-                            (self._build_user_memory_tab(), "使用者記憶"),
+                            (self._build_user_memory_tab(), "使用者限制 / 記憶"),
                             (self._build_web_tab(), "網路搜尋")):
             self.tabs.addTab(scrolled(page), title)
         self.tabs.currentChanged.connect(self._on_tab_changed)
@@ -299,6 +299,9 @@ class MainWindow(QMainWindow):
         self.d_ignored = QLineEdit()
         self.d_ignored.setPlaceholderText("用逗號分隔頻道 ID")
         form.addRow("忽略的頻道 ID", self.d_ignored)
+        self.d_ignored_users = QLineEdit()
+        self.d_ignored_users.setPlaceholderText("所有角色都不理這些使用者（不回覆、不插話）；用逗號分隔 Discord 使用者 ID")
+        form.addRow("忽略的使用者 ID", self.d_ignored_users)
         self.d_dm = QCheckBox("回應私訊 (DM)")
         self.d_ignore_bots = QCheckBox("不回應其他 bot（不包含這個程式自己的角色）")
         self.d_mention_reply = QCheckBox("回覆時標記（ping）對方")
@@ -869,6 +872,9 @@ class MainWindow(QMainWindow):
         self.b_error = QLineEdit()
         self.b_error.setPlaceholderText("留空 = 出錯時不說話；{name} 會換成角色名字；角色頁可以替每個角色另外設定")
         f.addRow("出錯時的回覆", self.b_error)
+        self.b_limit_reply = QLineEdit()
+        self.b_limit_reply.setPlaceholderText("留空 = 超過時安靜不回；{name} 會換成角色名字。上限在「使用者限制 / 記憶」頁設定")
+        f.addRow("超過呼叫次數時的回覆", self.b_limit_reply)
         self.b_extra = QPlainTextEdit()
         self.b_extra.setPlaceholderText("附加在每次 system prompt 最後的額外規則（所有角色共用）")
         f.addRow("額外指示", self.b_extra)
@@ -1011,10 +1017,15 @@ class MainWindow(QMainWindow):
         f.addRow("另外帶入幾位近期發言者的記憶", self.m_others)
         self.m_prompt = QPlainTextEdit()
         f.addRow("整理記憶的提示詞", self.m_prompt)
+        self.m_compress = QPlainTextEdit()
+        self.m_compress.setMaximumHeight(120)
+        f.addRow("記憶超過上限時\n精簡用的提示詞", self.m_compress)
         f.addRow(hint("提示詞可用的變數：{characters}（所有角色名字） {user} {max_chars} {memory} "
-                      "{messages}（即時筆記＋這段期間的訊息）\n"
+                      "{messages}（即時筆記＋這段期間的訊息，只有整理用）{length}（目前字數，只有精簡用）\n"
+                      "整理好的記憶超過長度上限時，會請模型精簡，最多試兩次；還是太長就從最後面整行截掉。"
+                      "已經超過上限的記憶（例如手動改過或調低了上限），下次整理時也會精簡。\n"
                       "整理時間到時如果程式沒開，下次啟動會補做。訊息很多時會分批整理，不會漏掉。\n"
-                      "要查看或手動修改每位使用者的記憶，請到「使用者記憶」分頁。"))
+                      "要查看或手動修改每位使用者的記憶，請到「使用者限制 / 記憶」分頁。"))
         lay.addWidget(g, 1)
         return w
 
@@ -1249,13 +1260,32 @@ class MainWindow(QMainWindow):
             top.addWidget(b)
         lay.addLayout(top)
 
+        new_row = QHBoxLayout()
+        self.b_new_unit = QComboBox()
+        for unit, name in LIMIT_UNIT_NAMES.items():
+            self.b_new_unit.addItem(name, unit)
+        self.b_new_count = spin(0, 100000, 1)
+        self.b_new_count.setMinimumWidth(80)
+        self.b_new_scope = QComboBox()
+        self.b_new_scope.addItem("每個角色分開算", "character")
+        self.b_new_scope.addItem("所有角色合起來算", "all")
+        for x in (QLabel("新使用者的預設上限（0 = 不限）：每"), self.b_new_unit, QLabel("最多"), self.b_new_count,
+                  QLabel("次"), self.b_new_scope):
+            new_row.addWidget(x)
+        new_row.addWidget(hint("只套用到之後第一次說話的人，現有使用者不受影響。按右下角「💾 儲存設定」生效。"), 1)
+        lay.addLayout(new_row)
+
         split = QSplitter(Qt.Horizontal)
         self.um_table = QTableWidget(0, 6)
         self.um_table.setHorizontalHeaderLabels(["使用者", "ID", "記憶", "待整理訊息", "即時筆記", "最後出現"])
         hh = self.um_table.horizontalHeader()
-        hh.setSectionResizeMode(0, QHeaderView.Stretch)
-        for col in range(1, 6):
-            hh.setSectionResizeMode(col, QHeaderView.Interactive)   # sized in _fill_user_table
+        # every border can be dragged; the last column takes what's left. Sized from the text on the first fill
+        for col in range(6):
+            hh.setSectionResizeMode(col, QHeaderView.Interactive)
+        hh.setStretchLastSection(True)
+        hh.setMinimumSectionSize(40)
+        self.um_table.setColumnWidth(0, 200)
+        self._um_sized = False
         self.um_table.verticalHeader().setVisible(False)
         self.um_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.um_table.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -1270,6 +1300,22 @@ class MainWindow(QMainWindow):
         self.um_header = QLabel("選擇左邊的使用者")
         self.um_header.setStyleSheet("font-size: 15px; font-weight: bold;")
         el.addWidget(self.um_header)
+        lim_row = QHBoxLayout()
+        self.um_lim_count = spin(0, 100000, 1)
+        self.um_lim_count.setMinimumWidth(80)
+        self.um_lim_unit = QComboBox()
+        for unit, name in LIMIT_UNIT_NAMES.items():
+            self.um_lim_unit.addItem(name, unit)
+        self.um_lim_scope = QComboBox()
+        self.um_lim_scope.addItem("每個角色分開算", "character")
+        self.um_lim_scope.addItem("所有角色合起來算", "all")
+        self.um_lim_save = QPushButton("儲存上限")
+        self.um_lim_save.clicked.connect(self._save_user_limit)
+        for x in (QLabel("呼叫次數上限（0 = 不限）：每"), self.um_lim_unit, QLabel("最多"), self.um_lim_count,
+                  QLabel("次"), self.um_lim_scope, self.um_lim_save):
+            lim_row.addWidget(x)
+        lim_row.addStretch(1)
+        el.addLayout(lim_row)
         self.um_editor = QPlainTextEdit()
         self.um_editor.setPlaceholderText("這裡是所有角色共用的、對這位使用者的記憶筆記。可以直接修改，按「儲存」生效。")
         self.um_editor.textChanged.connect(self._on_memory_edited)
@@ -1324,7 +1370,16 @@ class MainWindow(QMainWindow):
             lambda: self.um_msg_delete.setEnabled(bool(self.um_messages.selectedItems())))
         ml.addWidget(self.um_messages, 1)
         right.addWidget(msg_box)
-        right.setSizes([380, 150, 200])
+
+        names_box = QWidget()
+        nml = QVBoxLayout(names_box)
+        nml.setContentsMargins(0, 0, 0, 0)
+        nml.addWidget(QLabel("用過的暱稱（由新到舊）"))
+        self.um_names = QPlainTextEdit()
+        self.um_names.setReadOnly(True)
+        nml.addWidget(self.um_names, 1)
+        right.addWidget(names_box)
+        right.setSizes([380, 150, 200, 90])
         split.addWidget(right)
         split.setSizes([420, 680])
         lay.addWidget(split, 1)
@@ -1545,11 +1600,15 @@ class MainWindow(QMainWindow):
         self.um_table.blockSignals(False)
         # size the small columns from the actual text: the Windows 11 style adds cell padding that
         # Qt's automatic sizing leaves out, which made them collapse to "..."
-        fm = self.um_table.fontMetrics()
-        for col in range(1, self.um_table.columnCount()):
-            texts = [self.um_table.horizontalHeaderItem(col).text()]
-            texts += [self.um_table.item(r, col).text() for r in range(self.um_table.rowCount())]
-            self.um_table.horizontalHeader().resizeSection(col, max(fm.horizontalAdvance(t) for t in texts) + 36)
+        # (only once, so widths the user dragged stay put when the list is refreshed)
+        if not self._um_sized and self.um_table.rowCount():
+            self._um_sized = True
+            fm = self.um_table.fontMetrics()
+            for col in range(self.um_table.columnCount()):
+                texts = [self.um_table.horizontalHeaderItem(col).text()]
+                texts += [self.um_table.item(r, col).text() for r in range(self.um_table.rowCount())]
+                width = max(fm.horizontalAdvance(t) for t in texts) + 36
+                self.um_table.horizontalHeader().resizeSection(col, min(max(width, 140), 260) if col == 0 else width)
         if select_row < 0 and self._mem_uid is not None and not self._mem_dirty:
             self._show_user(None)
         elif select_row >= 0 and not self._mem_dirty:
@@ -1586,8 +1645,23 @@ class MainWindow(QMainWindow):
         self.um_msg_delete_all.setEnabled(False)
         self.um_notes.clear()
         self.um_note_delete.setEnabled(False)
+        self._show_user_limit(None)
+        self.um_names.setPlainText("")
         if not user:
             return
+        names = self._db(lambda st: st.name_history(user["user_id"]), "無法讀取這位使用者的暱稱記錄")
+        if names is not DB_FAILED and self._mem_uid == user["user_id"]:
+            def when(ts):
+                return f"{datetime.fromtimestamp(ts):%Y-%m-%d %H:%M}" if ts else "時間不明"
+            parts = []
+            for i, n in enumerate(names):
+                end = "現在使用中" if i == len(names) - 1 else when(names[i + 1].get("since"))
+                parts.append(f"[{when(n.get('since'))} - {end}] {n['name']}")
+            parts.reverse()
+            self.um_names.setPlainText("\n".join(parts) if parts else "（還沒有記錄）")
+        lim = self._db(lambda st: st.get_user_limit(user["user_id"]), "無法讀取這位使用者的呼叫次數上限")
+        if lim is not DB_FAILED and self._mem_uid == user["user_id"]:
+            self._show_user_limit(lim, enabled=True)
         got = self._db(lambda st: (st.messages_by_author(user["user_id"], 50), st.notes_for(user["user_id"])),
                        "無法讀取這位使用者的資料")
         if got is DB_FAILED or self._mem_uid != user["user_id"]:
@@ -1599,6 +1673,27 @@ class MainWindow(QMainWindow):
             self.um_notes.addItem(item)
         self.um_note_delete.setEnabled(bool(notes))
         self._fill_messages(msgs)
+
+    def _show_user_limit(self, lim: dict | None, enabled: bool = False) -> None:
+        self.um_lim_count.setValue(lim["count"] if lim else 0)
+        self.um_lim_unit.setCurrentIndex(max(0, self.um_lim_unit.findData(lim["unit"] if lim else "minute")))
+        self.um_lim_scope.setCurrentIndex(max(0, self.um_lim_scope.findData(lim["scope"] if lim else "character")))
+        for x in (self.um_lim_count, self.um_lim_unit, self.um_lim_scope, self.um_lim_save):
+            x.setEnabled(enabled)
+
+    def _save_user_limit(self) -> None:
+        uid = self._mem_uid
+        if uid is None:
+            return
+        count, unit, scope = self.um_lim_count.value(), self.um_lim_unit.currentData(), self.um_lim_scope.currentData()
+        if self._db(lambda st: st.set_user_limit(uid, count, unit, scope), "無法儲存呼叫次數上限") is DB_FAILED:
+            return
+        if count:
+            how = "每個角色分開算" if scope == "character" else "所有角色合起來算"
+            msg = f"已設定上限：每{LIMIT_UNIT_NAMES[unit]}最多 {count} 次（{how}）。"
+        else:
+            msg = "已取消這位使用者的呼叫次數上限。"
+        QMessageBox.information(self, "呼叫次數上限", msg + "執行中的角色馬上生效，不用重開。")
 
     def _fill_messages(self, msgs) -> None:
         self.um_messages.clear()
@@ -1672,7 +1767,7 @@ class MainWindow(QMainWindow):
         star = "　● 未儲存" if self._mem_dirty else ""
         self.um_header.setText(f"{user['name']}（ID {user['user_id']}）　最後更新：{when}{star}")
         n, limit = len(self.um_editor.toPlainText()), self.m_max_chars.value()
-        self.um_count.setText(f"{n} / {limit} 字" + ("（超過上限，AI 整理時會被精簡）" if n > limit else ""))
+        self.um_count.setText(f"{n} / {limit} 字" + ("（超過上限，下次整理時會精簡到上限內）" if n > limit else ""))
 
     # ---- actions
     def _save_memory(self) -> bool:
@@ -1836,6 +1931,7 @@ class MainWindow(QMainWindow):
         d = cfg.discord
         self.d_allowed.setText(ids_to_text(d.allowed_channels))
         self.d_ignored.setText(ids_to_text(d.ignored_channels))
+        self.d_ignored_users.setText(ids_to_text(d.ignored_users))
         self.d_dm.setChecked(d.respond_in_dm)
         self.d_ignore_bots.setChecked(d.ignore_bots)
         self.d_mention_reply.setChecked(d.mention_author_on_reply)
@@ -1892,6 +1988,10 @@ class MainWindow(QMainWindow):
         self.b_lang_remind.setPlainText(b.language_reminder)
         self.b_lang_remind_others.setPlainText(b.language_reminder_others)
         self.b_error.setText(b.error_reply)
+        self.b_limit_reply.setText(b.limit_reply)
+        self.b_new_count.setValue(b.new_user_limit_count)
+        self.b_new_unit.setCurrentIndex(max(0, self.b_new_unit.findData(b.new_user_limit_unit)))
+        self.b_new_scope.setCurrentIndex(max(0, self.b_new_scope.findData(b.new_user_limit_scope)))
         self.b_extra.setPlainText(b.extra_instructions)
 
         i = cfg.interject
@@ -1933,6 +2033,7 @@ class MainWindow(QMainWindow):
         self.m_max_chars.setValue(m.max_memory_chars)
         self.m_others.setValue(m.include_others)
         self.m_prompt.setPlainText(m.update_prompt)
+        self.m_compress.setPlainText(m.compress_prompt)
         self._log_level = cfg.log_level
 
     def collect(self) -> AppConfig | None:
@@ -1954,6 +2055,7 @@ class MainWindow(QMainWindow):
                 "discord": {
                     "allowed_channels": text_to_ids(self.d_allowed.text()),
                     "ignored_channels": text_to_ids(self.d_ignored.text()),
+                    "ignored_users": text_to_ids(self.d_ignored_users.text()),
                     "respond_in_dm": self.d_dm.isChecked(),
                     "ignore_bots": self.d_ignore_bots.isChecked(),
                     "mention_author_on_reply": self.d_mention_reply.isChecked(),
@@ -2012,6 +2114,10 @@ class MainWindow(QMainWindow):
                     "language_reminder": self.b_lang_remind.toPlainText().strip(),
                     "language_reminder_others": self.b_lang_remind_others.toPlainText().strip(),
                     "error_reply": self.b_error.text(),
+                    "limit_reply": self.b_limit_reply.text(),
+                    "new_user_limit_count": self.b_new_count.value(),
+                    "new_user_limit_unit": self.b_new_unit.currentData(),
+                    "new_user_limit_scope": self.b_new_scope.currentData(),
                     "extra_instructions": self.b_extra.toPlainText(),
                 },
                 "interject": {
@@ -2034,6 +2140,7 @@ class MainWindow(QMainWindow):
                     "max_memory_chars": self.m_max_chars.value(),
                     "include_others": self.m_others.value(),
                     "update_prompt": self.m_prompt.toPlainText(),
+                    "compress_prompt": self.m_compress.toPlainText(),
                 },
                 "log_level": self._log_level,
             })
@@ -2083,7 +2190,7 @@ class MainWindow(QMainWindow):
         self.m_next.setText(f"下次整理：{nxt:%Y-%m-%d %H:%M}（儲存設定後生效，執行中也會即時套用）")
 
     def _on_tab_changed(self, index: int) -> None:
-        if self.tabs.tabText(index) == "使用者記憶":
+        if self.tabs.tabText(index) == "使用者限制 / 記憶":
             self.refresh_memories()
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API

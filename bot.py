@@ -17,7 +17,7 @@ import re
 import sys
 import time
 from difflib import SequenceMatcher
-from collections import OrderedDict, defaultdict
+from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable
 from datetime import datetime, timedelta
 
@@ -29,7 +29,7 @@ from config import AppConfig, PersonaConfig
 from llm import LLMPool, image_part, strip_think, text_part, video_part
 from media import (Transcriber, download, is_audio, is_image, is_video, numbered_sheet, prepare_image, prepare_video,
                    video_media_type)
-from store import AsyncStore, MessageRow, Store
+from store import LIMIT_UNIT_NAMES, LIMIT_UNITS, AsyncStore, MessageRow, Store
 from websearch import WebTools, extract_urls
 
 log = logging.getLogger(__name__)
@@ -110,6 +110,10 @@ class Hub:
         self._emoji_bad: set[int] = set()                 # emoji whose picture couldn't be downloaded
         self._emoji_lock = asyncio.Lock()
         self._emoji_retry_at = 0.0                        # vision model failed: don't ask again before this
+        self._calls: dict[tuple[int, str], deque] = defaultdict(deque)   # (user, character id or "*") -> call times, last hour
+        self._limit_told: set[tuple[int, str]] = set()   # already reminded that they're over their limit
+        self._limit_checked: set[int] = set()            # users already checked for the new-user default
+        self._known_names: dict[int, str] = {}           # user id -> nickname last recorded this session
 
     # ---- lifecycle -------------------------------------------------------
     def start(self) -> None:
@@ -182,6 +186,8 @@ class Hub:
         if message.id in self._handled:
             return
         self._handled[message.id] = True
+        await self._new_user_default(message.author)   # before logging: a stored message means "not new"
+        await self._track_name(message)
         await self.log_message(message)
 
         author, dc = message.author, self.cfg.discord
@@ -195,6 +201,8 @@ class Hub:
             elif dc.ignore_bots:
                 return
 
+        if author.id in dc.ignored_users:
+            return   # on the ignore list: every character stays silent (the message is still kept as context)
         audience = [b for b in self.bots.values() if b.user.id != author.id and b.can_see(message.channel)]
         if not audience:
             return
@@ -202,8 +210,9 @@ class Hub:
         addressed = [b for b in audience if await b.directly_addressed(message)]
         if addressed:
             for b in addressed:
-                b.engage(message.channel.id)
-                self.spawn(b.respond(message, interject=False))
+                if await self.call_allowed(b, message):
+                    b.engage(message.channel.id)
+                    self.spawn(b.respond(message, interject=False))
             return
 
         if author.bot:
@@ -214,8 +223,9 @@ class Hub:
         triggered = [(pos, i, b) for i, b in enumerate(audience) if (pos := b.trigger_position(message)) is not None]
         if triggered:
             b = min(triggered)[2]
-            b.engage(message.channel.id)
-            self.spawn(b.respond(message, interject=False))
+            if await self.call_allowed(b, message):
+                b.engage(message.channel.id)
+                self.spawn(b.respond(message, interject=False))
             return
 
         b = await self._pick_interjector(message, audience)
@@ -224,6 +234,52 @@ class Hub:
             self.spawn(b.respond(message, interject=True))
         elif self.cfg.transcription.transcribe_all and self.transcriber.enabled and message.attachments:
             self.media(message, want_images=False)
+
+    async def _track_name(self, message: discord.Message) -> None:
+        """Notice nickname changes: keep the history and give their memory the new name."""
+        author = message.author
+        if author.bot or self._known_names.get(author.id) == author.display_name:
+            return
+        self._known_names[author.id] = author.display_name
+        previous = await self.db.note_user_name(author.id, author.display_name, message.created_at.timestamp())
+        if previous:
+            log.info("使用者 %s 改了暱稱：%s → %s", author.id, previous, author.display_name)
+
+    async def _new_user_default(self, author) -> None:
+        """A user talking for the very first time gets the default call limit from the behaviour page."""
+        bc = self.cfg.behavior
+        if author.bot or bc.new_user_limit_count <= 0 or author.id in self._limit_checked:
+            return
+        self._limit_checked.add(author.id)
+        if await self.db.apply_new_user_limit(author.id, bc.new_user_limit_count, bc.new_user_limit_unit,
+                                              bc.new_user_limit_scope):
+            log.info("新使用者 %s 套用預設呼叫次數上限：每%s %d 次", author.display_name,
+                     LIMIT_UNIT_NAMES.get(bc.new_user_limit_unit, "分鐘"), bc.new_user_limit_count)
+
+    async def call_allowed(self, b: "FishtankBot", message: discord.Message) -> bool:
+        """The user's call limit (set on the GUI's user page). An allowed call is counted; the first refused one
+        gets a single reminder, later ones are ignored quietly until the user is under the limit again."""
+        if message.author.bot:
+            return True
+        lim = await self.db.get_user_limit(message.author.id)
+        if lim is None:
+            return True
+        key = (message.author.id, "*" if lim["scope"] == "all" else b.persona_id)
+        now, window = time.time(), LIMIT_UNITS[lim["unit"]]
+        calls = self._calls[key]
+        while calls and now - calls[0] >= max(LIMIT_UNITS.values()):
+            calls.popleft()
+        if sum(1 for t in calls if now - t < window) >= lim["count"]:
+            first = key not in self._limit_told
+            log.info("[%s] %s 超過呼叫次數上限（每%s %d 次），%s", b.persona.name, message.author.display_name,
+                     LIMIT_UNIT_NAMES[lim["unit"]], lim["count"], "提醒一次" if first else "不回應")
+            if first:
+                self._limit_told.add(key)
+                self.spawn(b.say_limited(message))
+            return False
+        calls.append(now)
+        self._limit_told.discard(key)
+        return True
 
     async def _pick_interjector(self, message: discord.Message,
                                 audience: list["FishtankBot"]) -> "FishtankBot | None":
@@ -816,6 +872,17 @@ class FishtankBot(discord.Client):
                 break
         return problems
 
+    async def say_limited(self, message: discord.Message) -> None:
+        """The one reminder a user gets when they go over their call limit."""
+        line = self.cfg.behavior.limit_reply.replace("{name}", self.persona.name).strip()
+        if not line:
+            return
+        try:
+            channel = await self._own_channel(message.channel.id)
+            await self._send(channel, channel.get_partial_message(message.id), line, interject=False, ping=False)
+        except discord.HTTPException as e:
+            log.warning("[%s] 送不出次數上限的提醒: %s", self.persona.name, e)
+
     def error_line(self) -> str:
         """What this character says when a reply fails: its own line, else the shared template with its name.
         A locked character never borrows another character's catchphrase here either."""
@@ -1089,6 +1156,7 @@ PARROT_LOOKBACK = 12   # how many recent messages by others the copy check looks
 PARROT_MIN_CHARS = 12  # copying this many characters in a row counts as parroting
 MEMORY_RETRIES = 3     # how many times to redo a merge when the note was edited while the AI was working
 MAX_BATCHES = 50       # safety stop for one user's backlog in a single run
+COMPRESS_TRIES = 2     # how many times to ask the model to shorten an over-long memory before cutting it
 MAX_NOTES_IN_PROMPT = 15
 EMOJI_BATCH = 16          # emoji per description request (one picture, 4 x 4)
 LAST_MERGE_KEY = "memory_last_merge"
@@ -1193,14 +1261,81 @@ async def update_memories(store: Store | AsyncStore, cfg: AppConfig, llms: LLMPo
 
 async def _update_all(store: AsyncStore, cfg: AppConfig, llms: LLMPool, character_names: list[str],
                       only_user: int | None) -> int:
-    count = 0
+    done: set[int] = set()
     for user_id, user_name, n_msgs, n_notes in await store.users_with_pending():
         if only_user is not None and user_id != only_user:
             continue
         if await _merge_user(store, cfg, llms, character_names, user_id, user_name):
-            count += 1
+            done.add(user_id)
             log.info("已更新 %s 的記憶（%d 則訊息、%d 筆筆記）", user_name, n_msgs, n_notes)
-    return count
+    # memories that are still too long (edited by hand, or the limit was lowered) are shortened too
+    for user_id, user_name in await store.memories_over(cfg.memory.max_memory_chars):
+        if only_user is not None and user_id != only_user:
+            continue
+        if await _shrink_user(store, cfg, llms, character_names, user_id, user_name):
+            done.add(user_id)
+    return len(done)
+
+
+def cut_to_limit(text: str, max_chars: int) -> str:
+    """Last resort: keep whole lines from the top while they fit; cut the first line only if it alone is too long."""
+    if len(text) <= max_chars:
+        return text
+    kept: list[str] = []
+    size = 0
+    for line in text.splitlines():
+        extra = len(line) + (1 if kept else 0)
+        if size + extra > max_chars:
+            break
+        kept.append(line)
+        size += extra
+    return "\n".join(kept).rstrip() if kept else text[:max_chars]
+
+
+async def fit_memory(llm, cfg: AppConfig, characters: str, user_name: str, text: str) -> str:
+    """Bring a memory note within max_memory_chars: ask the model to shorten it (up to COMPRESS_TRIES times),
+    and if it is still too long, drop the lines at the end that do not fit."""
+    mc = cfg.memory
+    limit = mc.max_memory_chars
+    for attempt in range(1, COMPRESS_TRIES + 1):
+        if len(text) <= limit:
+            return text
+        prompt = fill_template(mc.compress_prompt, {
+            "characters": characters, "persona": characters, "user": user_name, "max_chars": limit,
+            "length": len(text), "memory": text})
+        try:
+            out = strip_think(await llm.complete("", [{"role": "user", "content": [text_part(prompt)]}],
+                                                 max_tokens=max(2048, limit * 3)))
+        except Exception as e:  # noqa: BLE001
+            log.warning("精簡 %s 的記憶失敗: %s", user_name, e)
+            break
+        if not out or len(out) >= len(text):
+            log.warning("精簡 %s 的記憶沒有變短（第 %d 次）", user_name, attempt)
+            continue
+        if mc.force_traditional:
+            out = await to_traditional(llm, out, user_name)
+        log.info("已精簡 %s 的記憶：%d → %d 字（上限 %d）", user_name, len(text), len(out), limit)
+        text = out
+    if len(text) > limit:
+        log.warning("%s 的記憶精簡後仍有 %d 字，超過上限 %d 字，截掉最後幾行", user_name, len(text), limit)
+        text = cut_to_limit(text, limit)
+    return text
+
+
+async def _shrink_user(store: AsyncStore, cfg: AppConfig, llms: LLMPool, character_names: list[str],
+                       user_id: int, user_name: str) -> bool:
+    """Shorten a stored memory that is over the limit. Written only if nobody edited it meanwhile."""
+    old = await store.get_memory(user_id)
+    if not old or len(old.memory or "") <= cfg.memory.max_memory_chars:
+        return False
+    llm = llms.get(cfg.provider_for("memory"))
+    new = await fit_memory(llm, cfg, "、".join(character_names) or "角色", user_name, old.memory)
+    if new == old.memory:
+        return False
+    if await store.save_memory_if_unchanged(user_id, old.user_name or user_name, new, old.memory):
+        return True
+    log.info("%s 的記憶在精簡期間被修改了，下次再精簡", user_name)
+    return False
 
 
 async def _merge_user(store: AsyncStore, cfg: AppConfig, llms: LLMPool, character_names: list[str],
@@ -1242,8 +1377,9 @@ async def _merge_user(store: AsyncStore, cfg: AppConfig, llms: LLMPool, characte
                 return updated
             if mc.force_traditional:
                 new = await to_traditional(llm, new, user_name)
+            new = await fit_memory(llm, cfg, characters, user_name, new)
             own = [r.message_id for r in rows if r.author_id == user_id]
-            if await store.save_memory_if_unchanged(user_id, user_name, new[: mc.max_memory_chars * 2], base,
+            if await store.save_memory_if_unchanged(user_id, user_name, new, base,
                                               max(own) if own else None, [n.id for n in notes]):
                 updated = True
                 break
