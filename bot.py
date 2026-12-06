@@ -836,7 +836,9 @@ class FishtankBot(discord.Client):
         turns = []
         for row in history:
             if row.author_id == self.user.id:
-                turns.append({"role": "assistant", "content": [text_part(row.content)]})
+                content = strip_tool_markup(row.content)
+                if content:   # a reply that was only leaked tool-call text would teach the model to do it again
+                    turns.append({"role": "assistant", "content": [text_part(content)]})
             else:
                 tag = "（角色）" if row.author_id in characters else "（bot）" if row.is_bot else ""
                 turns.append({"role": "user", "content": [text_part(f"{tag}{row.author_name}: {row.content}")]})
@@ -862,11 +864,12 @@ class FishtankBot(discord.Client):
         for w in self.persona.forbidden_words:
             if w and w in reply:
                 problems.append(f"說了禁止用語「{w}」")
+        mine = URL_RE.sub(" ", reply)   # links are not anyone's words: a shared "https://www." is not copying
         for row in [r for r in history if r.author_id != self.user.id][-PARROT_LOOKBACK:]:
-            text = row.content.strip()
+            text = URL_RE.sub(" ", row.content).strip()
             if len(text) < PARROT_MIN_CHARS:
                 continue
-            m = SequenceMatcher(None, reply, text, autojunk=False).find_longest_match(0, len(reply), 0, len(text))
+            m = SequenceMatcher(None, mine, text, autojunk=False).find_longest_match(0, len(mine), 0, len(text))
             if m.size >= PARROT_MIN_CHARS:
                 problems.append(f"照抄了{row.author_name}說的「{text[m.b:m.b + m.size]}」")
                 break
@@ -908,6 +911,9 @@ class FishtankBot(discord.Client):
     def postprocess(self, text: str) -> str:
         if self.cfg.behavior.strip_think:
             text = strip_think(text)
+        if has_tool_markup(text):
+            log.warning("[%s] 模型把工具呼叫寫成文字了，已拿掉，不會送出: %s", self.persona.name, text[:120])
+            text = strip_tool_markup(text)
         text = text.strip()
         for n in {self.persona.name, self.user.display_name, self.user.name}:
             text = re.sub(rf"^\s*{re.escape(n)}\s*[:：]\s*", "", text)
@@ -1088,6 +1094,26 @@ class FishtankBot(discord.Client):
 
 
 # ============================================================================ helpers ====
+URL_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
+# tool calls some models (e.g. Qwen) write as plain text when no tools are offered, or when the server's parser
+# misses them: <tool_call><function=web_search><parameter=queries>...</parameter></function></tool_call>
+_TOOL_BLOCK_RE = re.compile(r"<tool_call>.*?(?:</tool_call>|\Z)|<function=[^>]*>.*?(?:</function>|\Z)",
+                            re.DOTALL | re.IGNORECASE)
+_TOOL_TAG_RE = re.compile(r"</?(?:tool_call|function|parameter)(?:=[^>]*)?>", re.IGNORECASE)
+
+
+def has_tool_markup(text: str) -> bool:
+    return bool(_TOOL_TAG_RE.search(text or ""))
+
+
+def strip_tool_markup(text: str) -> str:
+    """Drop tool-call text a model wrote into its reply; whatever real reply is around it stays."""
+    if not has_tool_markup(text):
+        return text
+    text = _TOOL_TAG_RE.sub("", _TOOL_BLOCK_RE.sub("", text))
+    return re.sub(r"\n\s*\n+", "\n", text).strip()
+
+
 _SENTENCE_END = "。！？!?…～~」』）)\n"
 
 
