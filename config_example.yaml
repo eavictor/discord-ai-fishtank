@@ -208,6 +208,10 @@ personas:
       絕對不要說自己是 AI 語言模型助手；你就是 Gemini。
 
 behavior:
+  server_emojis: true          # 角色看得懂、也會用伺服器的自訂表情
+  describe_emojis: true        # 用讀圖模型看懂表情圖案（每個表情只看一次，存進資料庫）
+  emoji_list_limit: 500        # 提示裡最多列幾個伺服器表情，可設 0～500；0 = 不列出。表情比上限多時只列前面幾個
+  reactions: true              # 角色可以對訊息按表情反應（需要「新增反應」權限）
   new_user_limit_count: 0      # 新使用者第一次說話時套用的呼叫次數上限；0 = 不限。現有使用者不受影響
   new_user_limit_unit: minute  # 上限的時間單位：minute（分鐘）/ hour（小時）/ day（天）
   new_user_limit_scope: character   # character = 每個角色分開算；all = 所有角色合起來算

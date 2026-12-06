@@ -867,6 +867,9 @@ class MainWindow(QMainWindow):
         self.b_emoji_limit = spin(0, 500, 10, " 個")
         self.b_emoji_limit.setSpecialValueText("不列出")
         f.addRow("提示裡最多列幾個表情", self.b_emoji_limit)
+        f.addRow("", hint("可設 0～500 個，預設 500。0 = 不列出，角色就不知道伺服器有哪些表情。"
+                          "表情比上限多時，照伺服器表情的順序只列前面幾個；數字越大，角色能挑的表情越多，"
+                          "但每次回覆的提示詞也越長。"))
         self.b_react = QCheckBox("角色可以對訊息按表情反應（需要「新增反應」權限）")
         f.addRow("", self.b_react)
         self.b_error = QLineEdit()

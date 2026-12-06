@@ -153,7 +153,7 @@ class BehaviorConfig(BaseModel):
     max_video_mb: int = 20             # larger videos are not downloaded
     server_emojis: bool = True         # characters read :name: and may use this server's custom emoji
     describe_emojis: bool = True       # the vision model looks at each emoji picture once and describes it
-    emoji_list_limit: int = 50         # at most this many emoji names go into the system prompt
+    emoji_list_limit: int = 500        # at most this many emoji names go into the system prompt (0-500, 0 = none)
     reactions: bool = True             # characters may react to the message with [反應: …]
     limit_reply: str = "（{name}被叫太多次了，休息一下再來找我吧）"   # said once when a user hits their call limit; "" = stay quiet
     # call limit copied to a user the first time they ever talk (0 = no limit); later changes don't touch them

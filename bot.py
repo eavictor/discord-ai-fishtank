@@ -1104,17 +1104,22 @@ def clip_reply(text: str, limit: int) -> str:
     return cut[: limit - 1].rstrip() + "…"
 
 
+# 10013 access denied, 10022 invalid argument, 10038 not a socket, 10054 reset by peer, 10057 not connected:
+# what socket.shutdown() raises on Windows for a connection that is already gone
+CLOSED_SOCKET_WINERRORS = {10013, 10022, 10038, 10054, 10057}
+
+
 def quiet_closed_sockets(loop: asyncio.AbstractEventLoop) -> None:
-    """Windows' asyncio loop logs a full traceback (OSError WinError 10022) when it tidies up a connection the
-    other side already dropped, e.g. a server that refused or reset it. Nothing is lost and nothing can be done
-    about it, so it goes to the debug log; every other loop error is still logged as before."""
+    """Windows' asyncio loop logs a full traceback (OSError WinError 10022 / 10013 and the like) when it tidies up
+    a connection the other side already dropped, e.g. a server that refused, reset or idled it out. Nothing is lost
+    and nothing can be done about it, so it goes to the debug log; every other loop error is still logged as before."""
     if sys.platform != "win32":
         return
     previous = loop.get_exception_handler()
 
     def handler(lp: asyncio.AbstractEventLoop, context: dict) -> None:
         exc = context.get("exception")
-        if (isinstance(exc, OSError) and getattr(exc, "winerror", None) == 10022
+        if (isinstance(exc, OSError) and getattr(exc, "winerror", None) in CLOSED_SOCKET_WINERRORS
                 and "_call_connection_lost" in str(context.get("message", ""))):
             log.debug("忽略 Windows 關閉已斷線連線時的錯誤: %s", exc)
             return
