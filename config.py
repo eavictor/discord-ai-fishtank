@@ -184,6 +184,9 @@ class MemoryConfig(BaseModel):
         "這些訊息來自群組聊天，除非內容明顯是對某個角色說的，否則不要假設該使用者是在跟角色說話。\n"
         "請整合出更新後的記憶筆記：保留仍然成立的重點，加入新的事實（暱稱、喜好、正在做的事、"
         "和各個角色的互動與關係、說話風格、重要事件），刪掉過時或矛盾的內容。\n"
+        "每一條開頭標上這件事最後一次被提到的日期，格式是 [YYYY-MM-DD]，例如「- [2026-12-05] 喜歡吃白飯」："
+        "目前記憶裡已有的日期照原樣保留；新資料提到的事用那則訊息或筆記的日期，舊的事又被提到就改成新的日期；"
+        "目前記憶裡沒有日期、新資料也沒再提到的條目，就維持不標日期。\n"
         "約定、承諾、借還東西、只跟某個角色說過的事，一定要寫清楚是跟哪個角色（例如「和某某角色約好週末一起看電影」，要寫出角色的名字），"
         "不要寫成所有角色共同的事；已經完成或取消的約定要刪掉或註明。\n"
         "只記錄關於這位使用者的資訊，不要記其他人的隱私細節。用繁體中文條列，總長不超過 {max_chars} 字。"
@@ -193,9 +196,11 @@ class MemoryConfig(BaseModel):
     compress_prompt: str = (
         "下面是 Discord 群組裡角色們（{characters}）對使用者「{user}」的共同記憶筆記，"
         "目前 {length} 字，超過上限 {max_chars} 字。\n"
-        "請把它精簡到不超過 {max_chars} 字，可以適度遺忘：先合併重複的內容、把句子寫短，"
-        "還是太長就刪掉不重要的事（瑣碎的閒聊、一次性的小事、已經過時的近況、細節性的舉例）。"
-        "暱稱、重要事件、和各個角色的關係、還沒完成的約定與承諾優先保留，約定要保留是跟哪個角色。"
+        "請把它精簡到不超過 {max_chars} 字，可以適度遺忘，照這個順序：先合併重複的內容、把句子寫短；"
+        "還是太長，就刪掉不重要的事（瑣碎的閒聊、一次性的小事、已經過時的近況、細節性的舉例）；"
+        "再不夠，就從日期最舊的條目開始刪，沒有標日期的條目當作最舊。"
+        "暱稱、和各個角色的關係、還沒完成的約定與承諾就算比較舊也盡量保留，約定要保留是跟哪個角色。"
+        "每一條開頭的 [YYYY-MM-DD] 日期照原樣保留。"
         "不要加入原本沒有的內容。用繁體中文條列，只輸出筆記本身，不要任何前言。\n\n"
         "## 目前的記憶\n{memory}"
     )
@@ -254,6 +259,10 @@ _OLD_DEFAULT_PROMPTS = {
     "f4847cc83da3fc2826a296f9b57b9c55837f70f7c98059e76a7fb652279c1ba6",   # one memory per character
     "890cae6b96da9bc2c0310dbada6e4b503f983cd0133ff8c5469ee28c9a189a32",   # shared memory, no promise rule
     "641bba857c09884e229aa960598afd60e345cd58ce53164ec4c85d05496d48a1",   # promise rule with a 大肥魚 example
+    "6aa87c8f2cc4622b9de0df14befda9c4959be154449c3587169bb122aa01dc5f",   # before date tags
+}
+_OLD_DEFAULT_COMPRESS_PROMPTS = {
+    "5f9f59800e35a45d836b86aefd69f11a73ab6e76e8a53b10c73a0b8acf948e3e",   # before oldest-first
 }
 
 
@@ -280,6 +289,9 @@ def _migrate(data: dict) -> dict:
     prompt = memory.get("update_prompt")
     if isinstance(prompt, str) and hashlib.sha256(prompt.encode()).hexdigest() in _OLD_DEFAULT_PROMPTS:
         memory.pop("update_prompt")
+    prompt = memory.get("compress_prompt")
+    if isinstance(prompt, str) and hashlib.sha256(prompt.encode()).hexdigest() in _OLD_DEFAULT_COMPRESS_PROMPTS:
+        memory.pop("compress_prompt")
     token = (data.get("discord") or {}).pop("token", "") or ""
     active = data.pop("active_persona", None)
     personas = data.get("personas") or []

@@ -237,6 +237,10 @@ memory:
   consolidate_time: "04:00"   # 每天幾點整理記憶
   realtime_notes: true        # 角色聊天時可以即時記下重要的事
   force_traditional: true     # 整理好的記憶如果是簡體中文，請模型再轉成繁體
+  max_memory_chars: 2000      # 每人記憶長度上限；超過時請模型精簡：先刪不重要的事，再從日期最舊的條目開始刪
+                              # （每條開頭標著最後一次提到的日期 [YYYY-MM-DD]，沒有日期的當作最舊）；
+                              # 模型兩次都壓不下來，程式就從最舊的條目開始整條刪掉，一定在上限內
+  # update_prompt（整理用）和 compress_prompt（精簡用）沒寫就用程式內建的預設提示詞，可在 GUI「記憶」頁修改
 
 web:
   enabled: true

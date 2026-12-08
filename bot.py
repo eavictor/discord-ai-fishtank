@@ -1308,19 +1308,32 @@ async def _update_all(store: AsyncStore, cfg: AppConfig, llms: LLMPool, characte
     return len(done)
 
 
+MEMORY_DATE_RE = re.compile(r"\[(\d{4}-\d{2}-\d{2})\]")
+
+
 def cut_to_limit(text: str, max_chars: int) -> str:
-    """Last resort: keep whole lines from the top while they fit; cut the first line only if it alone is too long."""
+    """Last resort: drop whole lines, oldest first, until the note fits. Each memory line starts with the date it
+    was last mentioned ([YYYY-MM-DD]); lines without a date count as the oldest, and among lines of the same date
+    the lower ones go first. The lines that stay keep their order."""
+    text = text.strip()
     if len(text) <= max_chars:
         return text
-    kept: list[str] = []
-    size = 0
-    for line in text.splitlines():
-        extra = len(line) + (1 if kept else 0)
-        if size + extra > max_chars:
+    lines = text.splitlines()
+
+    def age(i: int) -> tuple[str, int]:
+        m = MEMORY_DATE_RE.search(lines[i])
+        return (m.group(1) if m else "", -i)
+
+    keep = set(range(len(lines)))
+    for i in sorted(range(len(lines)), key=age):
+        if len("\n".join(lines[j] for j in sorted(keep))) <= max_chars:
             break
-        kept.append(line)
-        size += extra
-    return "\n".join(kept).rstrip() if kept else text[:max_chars]
+        keep.discard(i)
+    out = "\n".join(lines[j] for j in sorted(keep)).strip()
+    if out:
+        return out
+    newest = max(range(len(lines)), key=age)   # even the newest line alone is too long
+    return lines[newest][:max_chars].strip()
 
 
 async def fit_memory(llm, cfg: AppConfig, characters: str, user_name: str, text: str) -> str:
@@ -1348,7 +1361,7 @@ async def fit_memory(llm, cfg: AppConfig, characters: str, user_name: str, text:
         log.info("已精簡 %s 的記憶：%d → %d 字（上限 %d）", user_name, len(text), len(out), limit)
         text = out
     if len(text) > limit:
-        log.warning("%s 的記憶精簡後仍有 %d 字，超過上限 %d 字，截掉最後幾行", user_name, len(text), limit)
+        log.warning("%s 的記憶精簡後仍有 %d 字，超過上限 %d 字，從最舊的條目開始整行刪掉", user_name, len(text), limit)
         text = cut_to_limit(text, limit)
     return text
 
