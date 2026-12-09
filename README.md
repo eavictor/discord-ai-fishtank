@@ -76,12 +76,20 @@
 
 ## 安裝
 
+點兩下 `setup.cmd`：建立虛擬環境 `.venv`（要先裝好 Python 3）並安裝 `requirements.txt` 的套件。之後更新程式、套件清單有變時，再點一次就好。
+
+也可以自己下指令：
+
 ```powershell
 python -m venv .venv
 .venv\Scripts\python -m pip install -r requirements.txt
 ```
 
 ## 啟動
+
+點兩下 `run.cmd` 開啟設定視窗（不會留黑色的命令列視窗；執行紀錄在 `fishtank.log`）。還沒安裝或套件缺了時，會提示先執行 `setup.cmd`。
+
+也可以自己下指令：
 
 ```powershell
 .venv\Scripts\python main.py
@@ -180,6 +188,7 @@ Channels where the bot lacks View Channels or Send Messages are skipped silently
 | 檔案 | 用途 |
 | --- | --- |
 | `main.py` | 進入點（GUI / `--headless`） |
+| `setup.cmd` / `run.cmd` | 點兩下安裝套件 / 開啟設定視窗 |
 | `gui.py` | PySide6 設定與控制介面 |
 | `runner.py` | 在背景執行緒跑所有角色，給 GUI 個別啟動 / 停止 |
 | `bot.py` | `Hub`（每則訊息只處理一次、決定誰回、共用圖片 / 語音 / 記憶）與每個角色的 Discord bot |
