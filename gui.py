@@ -380,8 +380,10 @@ class MainWindow(QMainWindow):
                                   "影片截圖超過時會拼成一張；不知道就留「不限」，伺服器拒收時會自動照它說的上限重送。")
         form.addRow("每次最多幾張圖", self.p_max_img)
         self.p_video = QCheckBox("這個模型能直接看整段影片（只有 OpenAI 類型；不勾 = 改送幾張影片截圖）")
-        self.p_video.setToolTip("Gemini、Qwen-VL（vLLM）等支援 video_url 的伺服器才勾。\n"
-                                "大部分本機伺服器和 Anthropic 不收影片，不勾就好：影片會截幾張畫面當圖片送。")
+        self.p_video.setToolTip("Gemini、Qwen-VL（vLLM）、TensorFold v1.4.1 以上（/v1/models 的 input_types 有 video）\n"
+                                "等支援 video_url 的伺服器才勾。\n"
+                                "大部分本機伺服器和 Anthropic 不收影片，不勾就好：影片會截幾張畫面當圖片送。\n"
+                                "勾了但伺服器拒收時，會自動改送截圖重試。")
         form.addRow("", self.p_video)
         self.p_tools = QCheckBox("支援工具呼叫 / function calling（上網搜尋需要）")
         form.addRow("", self.p_tools)

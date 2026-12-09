@@ -26,7 +26,7 @@ providers:
     reasoning_effort: low              # 思考強度：none / low / medium / high…；留空 = 不傳送（本機伺服器通常留空）
     supports_vision: false             # 這個模型能不能看圖；伺服器要能收圖片才可以改 true
     max_images_per_request: 0          # 伺服器一次最多收幾張圖（例如 --vision-max-images）；0 = 不限
-    supports_video: false              # 能直接收整段影片（video_url）才改 true；false = 改送截圖
+    supports_video: false              # 能直接收整段影片（video_url，例如 TensorFold v1.4.1 以上）才改 true；false = 改送截圖
     supports_tools: true               # 能不能呼叫工具（即時記憶筆記、上網需要）
   - name: OpenAI
     type: openai
