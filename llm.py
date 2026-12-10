@@ -33,17 +33,73 @@ def _parse_args(raw: str | None) -> dict:
 
 _THINK_RE = re.compile(r"<think>.*?</think>", re.S | re.I)
 
+# tool calls some models (e.g. Qwen) write as plain text when no tools are offered, or when the server's parser
+# misses them: <tool_call><function=web_search><parameter=queries>...</parameter></function></tool_call>
+_TOOL_BLOCK_RE = re.compile(r"<tool_call>.*?(?:</tool_call>|\Z)|<function=[^>]*>.*?(?:</function>|\Z)",
+                            re.DOTALL | re.IGNORECASE)
+_TOOL_TAG_RE = re.compile(r"</?(?:tool_call|function|parameter)(?:=[^>]*)?>", re.IGNORECASE)
+_TEXT_FUNC_RE = re.compile(r"<function=([^>\s]+)\s*>(.*?)(?:</function>|\Z)", re.DOTALL | re.IGNORECASE)
+_TEXT_PARAM_RE = re.compile(r"<parameter=([^>\s]+)\s*>(.*?)(?:</parameter>|(?=<parameter=)|\Z)",
+                            re.DOTALL | re.IGNORECASE)
+_TEXT_JSON_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*(?:</tool_call>|\Z)", re.DOTALL | re.IGNORECASE)
+# said to a model that has no tool rounds left (or never had tools) but still wants to call one
+OUT_OF_TOOLS = ("[系統提示：現在不能再使用工具了（搜尋、讀網頁、記筆記都不行）。請根據上面已經有的資料直接回覆；"
+                "查不到的部分就照實說，不要寫工具呼叫，也不要說「我查一下」。]")
+
+
+def has_tool_markup(text: str) -> bool:
+    return bool(_TOOL_TAG_RE.search(text or ""))
+
+
+def strip_tool_markup(text: str) -> str:
+    """Drop tool-call text a model wrote into its reply; whatever real reply is around it stays."""
+    if not has_tool_markup(text):
+        return text
+    text = _TOOL_TAG_RE.sub("", _TOOL_BLOCK_RE.sub("", text))
+    return re.sub(r"\n\s*\n+", "\n", text).strip()
+
+
+def _param_value(raw: str):
+    raw = raw.strip()
+    try:
+        return json.loads(raw) if raw[:1] in "[{\"" or raw in ("true", "false", "null") or raw.isdigit() else raw
+    except json.JSONDecodeError:
+        return raw
+
+
+def text_tool_calls(text: str, offered: set[str]) -> list[tuple[str, dict]]:
+    """Tool calls the model wrote as text instead of real calls: [(name, arguments)], only for offered tools.
+    Reads Qwen's XML form (<function=name><parameter=key>value</parameter></function>) and the JSON form
+    (<tool_call>{"name": ..., "arguments": {...}}</tool_call>)."""
+    if not has_tool_markup(text):
+        return []
+    calls: list[tuple[str, dict]] = []
+    for name, body in _TEXT_FUNC_RE.findall(text):
+        args = {k: _param_value(v) for k, v in _TEXT_PARAM_RE.findall(body)}
+        calls.append((name.strip(), args))
+    if not calls:
+        for raw in _TEXT_JSON_CALL_RE.findall(text):
+            data = _parse_args(raw)
+            args = data.get("arguments", data.get("parameters", {}))
+            if isinstance(args, str):
+                args = _parse_args(args)
+            if data.get("name"):
+                calls.append((str(data["name"]), args if isinstance(args, dict) else {}))
+    return [(n, a) for n, a in calls if n in offered]
+
 
 def text_part(text: str) -> dict:
     return {"type": "text", "text": text}
 
 
 def video_part(media_type: str, data_b64: str, name: str = "", frames: list[dict] | None = None,
-               sheet: dict | None = None) -> dict:
+               sheet: dict | None = None, kind: str = "影片", note: str = "") -> dict:
     """A whole video. `frames` (image parts with time labels) stand in for it on models that cannot take video;
-    `sheet` (all frames in one image) where the server takes only a few images per request."""
+    `sheet` (all frames in one image) where the server takes only a few images per request.
+    `kind` names it to the model: 影片, or 動圖 for an animated GIF / sticker. `note` goes along with the video
+    itself (e.g. that a short GIF was slowed down)."""
     return {"type": "video", "media_type": media_type, "data": data_b64, "name": name, "frames": frames or [],
-            "sheet": sheet}
+            "sheet": sheet, "kind": kind, "note": note}
 
 
 def media_for(parts: list[dict], native_video: bool, max_images: int = 0) -> list[dict]:
@@ -56,20 +112,22 @@ def media_for(parts: list[dict], native_video: bool, max_images: int = 0) -> lis
             out.append(p)
             continue
         if native_video and p["data"]:
+            if p.get("note"):
+                out.append(text_part(p["note"]))
             out.append(dict(p))   # frames stay along: used if the server refuses the video
             continue
         shots = sum(f["type"] == "image" for f in p["frames"])
         if shots and shots <= budget:
-            out.append(text_part(f"[影片「{p['name']}」的 {shots} 張截圖，依時間順序：]"))
+            out.append(text_part(f"[{p.get('kind', '影片')}「{p['name']}」的 {shots} 張截圖，依時間順序：]"))
             out += p["frames"]
             budget -= shots
         elif shots and p.get("sheet") and budget >= 1:
-            out.append(text_part(f"[影片「{p['name']}」的 {shots} 張截圖拼成一張圖，依編號（左上到右下）是時間順序，"
+            out.append(text_part(f"[{p.get('kind', '影片')}「{p['name']}」的 {shots} 張截圖拼成一張圖，依編號（左上到右下）是時間順序，"
                                  "左上角標著時間：]"))
             out.append(p["sheet"])
             budget -= 1
         else:
-            out.append(text_part(f"[這則訊息附了影片「{p['name']}」，但你看不到影片內容；被問到就老實說看不到，不要猜。]"))
+            out.append(text_part(f"[這則訊息附了{p.get('kind', '影片')}「{p['name']}」，但你看不到內容；被問到就老實說看不到，不要猜。]"))
     return out
 
 
@@ -95,7 +153,7 @@ _IMAGE_CAP_RE = re.compile(r"at most (\d+) images?", re.I)
 
 
 def _unseen(p: dict) -> dict:
-    return text_part("[影片]" if p["type"] == "video" else "[圖片]")
+    return text_part(f"[{p.get('kind', '影片')}]" if p["type"] == "video" else "[圖片]")
 
 
 def image_part(media_type: str, data_b64: str) -> dict:
@@ -202,7 +260,7 @@ class LLMClient:
             if has_images:
                 log.warning("%s 不接受圖片或影片（設定裡勾了能看，但伺服器拒收），拿掉後重試：%s", self.cfg.name, e)
                 messages = [{**m, "content": [p if p["type"] == "text" else
-                                              text_part(f"[這裡有一{'段影片' if p['type'] == 'video' else '張圖片'}，"
+                                              text_part(f"[這裡有一{'段' + p.get('kind', '影片') if p['type'] == 'video' else '張圖片'}，"
                                                         "但目前的模型伺服器收不了，你看不到內容；被問到就老實說看不到。]")
                                               for p in m["content"]]}
                             for m in messages]
@@ -247,22 +305,45 @@ class LLMClient:
         if self.cfg.reasoning_effort:
             kwargs["reasoning_effort"] = self.cfg.reasoning_effort
         oa_tools = [{"type": "function", "function": t} for t in tools] if tools else None
+        offered = {t["name"] for t in tools} if tools else set()
 
         for round_no in range(rounds + 1):
             use_tools = oa_tools if round_no < rounds else None   # last round: must answer
+            if not use_tools and conv and conv[-1]["role"] == "tool":
+                # Out of tool rounds. Without tools in the request a model that still wants to search writes the
+                # call as text (and the reply is lost), so say plainly that it has to answer now.
+                conv.append({"role": "user", "content": OUT_OF_TOOLS})
             resp = await self._client.chat.completions.create(
                 messages=conv, **({"tools": use_tools} if use_tools else {}), **kwargs)
             if not resp.choices:
                 return ""
             msg = resp.choices[0].message
-            calls = msg.tool_calls or []
+            content = msg.content or ""
+            calls = [(c.id, c.function.name, _parse_args(c.function.arguments), c.model_dump(exclude_none=True))
+                     for c in msg.tool_calls or []]
+            if not calls and use_tools:
+                # the call came back as text (the server's parser missed it): make it the real call it meant to be
+                for k, (name, args) in enumerate(text_tool_calls(_THINK_RE.sub("", content), offered)):
+                    cid = f"call_text_{round_no}_{k}"
+                    calls.append((cid, name, args, {"id": cid, "type": "function", "function": {
+                        "name": name, "arguments": json.dumps(args, ensure_ascii=False)}}))
+                if calls:
+                    log.warning("%s 把工具呼叫寫成文字了，照它寫的執行：%s", self.cfg.name,
+                                "、".join(n for _, n, _, _ in calls))
+                    content = strip_tool_markup(content)
             if not calls or not use_tools:
-                return msg.content or ""
-            conv.append({"role": "assistant", "content": msg.content or "",
-                         "tool_calls": [c.model_dump(exclude_none=True) for c in calls]})
-            for c in calls:
-                result = await tool_handler(c.function.name, _parse_args(c.function.arguments))
-                conv.append({"role": "tool", "tool_call_id": c.id, "content": result})
+                if has_tool_markup(_THINK_RE.sub("", content)):
+                    # tools are off (or used up) but it still wrote a call: tell it so and ask once more
+                    log.warning("%s 沒有工具可用了還寫工具呼叫，提醒它直接回答再試一次", self.cfg.name)
+                    if conv[-1].get("content") != OUT_OF_TOOLS:
+                        conv.append({"role": "user", "content": OUT_OF_TOOLS})
+                    resp = await self._client.chat.completions.create(messages=conv, **kwargs)
+                    content = resp.choices[0].message.content or "" if resp.choices else ""
+                return content
+            conv.append({"role": "assistant", "content": content, "tool_calls": [raw for _, _, _, raw in calls]})
+            for cid, name, args, _ in calls:
+                result = await tool_handler(name, args)
+                conv.append({"role": "tool", "tool_call_id": cid, "content": result})
         return ""
 
     # ---- Anthropic dialect -----------------------------------------------

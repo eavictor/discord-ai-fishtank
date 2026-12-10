@@ -26,9 +26,9 @@ import discord
 
 import emojis
 from config import AppConfig, PersonaConfig
-from llm import LLMPool, image_part, strip_think, text_part, video_part
-from media import (Transcriber, download, is_audio, is_image, is_video, numbered_sheet, prepare_image, prepare_video,
-                   video_media_type)
+from llm import LLMPool, has_tool_markup, image_part, strip_think, strip_tool_markup, text_part, video_part
+from media import (Transcriber, download, is_audio, is_image, is_video, numbered_sheet, prepare_animated,
+                   prepare_image, prepare_video, video_media_type)
 from store import LIMIT_UNIT_NAMES, LIMIT_UNITS, AsyncStore, MessageRow, Store
 from websearch import WebTools, extract_urls
 
@@ -65,7 +65,8 @@ def describe_attachments(message: discord.Message) -> str:
         if is_audio(a.filename, a.content_type):
             notes.append("[語音訊息]" if a.is_voice_message() else f"[音訊: {a.filename}]")
         elif is_image(a.filename, a.content_type):
-            notes.append(f"[圖片: {a.filename}]")
+            gif = a.filename.lower().endswith(".gif") or (a.content_type or "").startswith("image/gif")
+            notes.append(f"[{'GIF' if gif else '圖片'}: {a.filename}]")
         elif is_video(a.filename, a.content_type):
             notes.append(f"[影片: {a.filename}]")
         else:
@@ -73,6 +74,19 @@ def describe_attachments(message: discord.Message) -> str:
     for s in message.stickers:
         notes.append(f"[貼圖: {s.name}]")
     return " ".join(notes)
+
+
+def _moving(media_type: str, b64: str, name: str, shots: list, sheet: tuple | None, kind: str,
+            note: str = "") -> dict:
+    """A video / animated-GIF part from prepare_video / prepare_animated output: frames carry their time
+    (m:ss for videos, seconds for GIFs, which are only a few seconds long)."""
+    frames: list[dict] = []
+    for t, mt, data in shots:
+        stamp = f"{t:.1f} 秒" if kind == "動圖" else f"{int(t) // 60}:{int(t) % 60:02d}"
+        frames += [text_part(f"（{stamp}）"), image_part(mt, data)]
+    part = video_part(media_type, b64, name, frames, image_part(*sheet) if sheet else None, kind, note)
+    part["still"] = image_part(shots[0][1], shots[0][2]) if shots else None
+    return part
 
 
 class _Bounded(OrderedDict):
@@ -320,22 +334,26 @@ class Hub:
                         if text:
                             transcripts.append(text)
                 elif want_images and is_image(a.filename, a.content_type) and len(images) < bc.max_images:
-                    mt, b64 = await asyncio.to_thread(prepare_image, await a.read(), bc.image_max_side)
-                    images.append(image_part(mt, b64))
+                    images.append(await self._picture(await a.read(), a.filename))
                 elif want_images and is_video(a.filename, a.content_type):
                     images.append(await self._video(a))
             except Exception as e:  # noqa: BLE001
                 log.warning("處理附件 %s 失敗: %s", a.filename, e)
         if want_images and self.http_session:
-            urls = []
+            urls: list[tuple[str, str, bool]] = []   # (url, name, is an MP4 of a GIF)
             for e in message.embeds:
+                if e.type == "gifv" and e.video and e.video.url and bc.video_frames > 0:
+                    # Tenor / Giphy / a pasted .gif link: Discord plays these as a looping MP4
+                    urls.append((e.video.proxy_url or e.video.url, e.provider.name or "GIF", True))
+                    continue
                 for src in (e.image, e.thumbnail):
                     if src and src.url:
-                        urls.append(src.proxy_url or src.url)
+                        urls.append((src.proxy_url or src.url, "", False))
             for s in message.stickers:
-                if s.format in (discord.StickerFormatType.png, discord.StickerFormatType.apng):
-                    urls.append(s.url)
-            for url in urls[: max(0, bc.max_images - len(images))]:
+                if s.format in (discord.StickerFormatType.png, discord.StickerFormatType.apng,
+                                discord.StickerFormatType.gif):
+                    urls.append((s.url, f"貼圖 {s.name}", False))
+            for url, name, gifv in urls[: max(0, bc.max_images - len(images))]:
                 if not await self.web.host_allowed(url):   # an embed without Discord's proxy may point anywhere
                     log.info("略過內網或本機的圖片網址：%s", url)
                     continue
@@ -343,8 +361,7 @@ class Hub:
                 if not data:
                     continue
                 try:
-                    mt, b64 = await asyncio.to_thread(prepare_image, data, bc.image_max_side)
-                    images.append(image_part(mt, b64))
+                    images.append(await self._gifv(data, name) if gifv else await self._picture(data, name))
                 except Exception as e:  # noqa: BLE001
                     log.debug("無法解析圖片 %s: %s", url, e)
         if transcripts:
@@ -364,15 +381,36 @@ class Hub:
         raw = await a.read()
         # decoding and base64 of a video take seconds of CPU: done on the video threads, never on the event loop
         loop = asyncio.get_running_loop()
-        b64, shots, sheet, err = await loop.run_in_executor(self._video_pool, prepare_video, raw, bc.video_frames,
+        b64, shots, sheet, err, _ = await loop.run_in_executor(self._video_pool, prepare_video, raw, bc.video_frames,
                                                              min(bc.image_max_side, 1024))
         if err:
             log.warning("影片 %s 截圖失敗（只有能直接看影片的模型看得到）: %s", name, err)
-        frames: list[dict] = []
-        for t, mt, data in shots:
-            frames += [text_part(f"（{int(t) // 60}:{int(t) % 60:02d}）"), image_part(mt, data)]
-        return video_part(video_media_type(name, a.content_type), b64, name, frames,
-                          image_part(*sheet) if sheet else None)
+        return _moving(video_media_type(name, a.content_type), b64, name, shots, sheet, "影片")
+
+    async def _picture(self, raw: bytes, name: str) -> dict:
+        """An image. An animated one (GIF, animated WebP / APNG, GIF sticker) is read like a short video:
+        as an MP4 for models that take video, otherwise several frames across the whole animation."""
+        bc = self.cfg.behavior
+        if bc.video_frames > 0:
+            moving = await asyncio.get_running_loop().run_in_executor(
+                self._video_pool, prepare_animated, raw, bc.video_frames, min(bc.image_max_side, 1024))
+            if moving:
+                b64, shots, sheet, err, note = moving
+                if err:
+                    log.info("動圖 %s 轉成影片失敗，改送截圖: %s", name or "（無名）", err)
+                if shots:
+                    return _moving("video/mp4" if b64 else "", b64, name or "GIF", shots, sheet, "動圖", note)
+        mt, b64 = await asyncio.to_thread(prepare_image, raw, bc.image_max_side)
+        return image_part(mt, b64)
+
+    async def _gifv(self, raw: bytes, name: str) -> dict:
+        """A Tenor / Giphy GIF, which Discord gives as a short MP4."""
+        bc = self.cfg.behavior
+        b64, shots, sheet, err, note = await asyncio.get_running_loop().run_in_executor(
+            self._video_pool, prepare_video, raw, bc.video_frames, min(bc.image_max_side, 1024), True)
+        if err:
+            log.info("GIF %s 截圖失敗: %s", name, err)
+        return _moving("video/mp4", b64, name, shots, sheet, "動圖", note)
 
     async def read_links(self, message: discord.Message) -> str:
         """Text of the links pasted in a message (once per message, shared by all characters)."""
@@ -934,8 +972,10 @@ class FishtankBot(discord.Client):
                 ref = message.reference.resolved if message.reference else None
                 if isinstance(ref, discord.Message) and ref.author.id != self.user.id:
                     images += await asyncio.shield(self.hub.media(ref))
-                videos = [p for p in images if p["type"] == "video"][:1]
-                images = [p for p in images if p["type"] != "video"][: cfg.behavior.max_images] + videos
+                # one video / GIF per reply; any further GIF shows as its first picked frame instead
+                videos = [p for p in images if p["type"] == "video"]
+                stills = [p["still"] for p in videos[1:] if p.get("still")]
+                images = ([p for p in images if p["type"] != "video"] + stills)[: cfg.behavior.max_images] + videos[:1]
 
                 history = await self.db.recent_messages(message.channel.id, message.id, cfg.behavior.history_limit)
                 current = await self.db.get_message(message.id)
@@ -1042,7 +1082,11 @@ class FishtankBot(discord.Client):
             if (not reply and not reacts) or (interject and SKIP_TOKEN in reply):
                 log.info("[%s] %s 決定不插話", persona.name, channel_label(message.channel))
                 return
-            reply = clip_reply(reply.replace(SKIP_TOKEN, "").strip(), cfg.behavior.max_reply_chars)
+            reply = reply.replace(SKIP_TOKEN, "").strip()
+            if reply:
+                # the language rule asks for Traditional Chinese, but some models (e.g. Qwen) slip into Simplified
+                reply = await to_traditional(llm, reply, persona.name, reply=True)
+            reply = clip_reply(reply, cfg.behavior.max_reply_chars)
             ping = cfg.interject.mention_user if interject else cfg.discord.mention_author_on_reply
             table = self._emoji_table(channel)
             if reply:
@@ -1095,25 +1139,6 @@ class FishtankBot(discord.Client):
 
 # ============================================================================ helpers ====
 URL_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
-# tool calls some models (e.g. Qwen) write as plain text when no tools are offered, or when the server's parser
-# misses them: <tool_call><function=web_search><parameter=queries>...</parameter></function></tool_call>
-_TOOL_BLOCK_RE = re.compile(r"<tool_call>.*?(?:</tool_call>|\Z)|<function=[^>]*>.*?(?:</function>|\Z)",
-                            re.DOTALL | re.IGNORECASE)
-_TOOL_TAG_RE = re.compile(r"</?(?:tool_call|function|parameter)(?:=[^>]*)?>", re.IGNORECASE)
-
-
-def has_tool_markup(text: str) -> bool:
-    return bool(_TOOL_TAG_RE.search(text or ""))
-
-
-def strip_tool_markup(text: str) -> str:
-    """Drop tool-call text a model wrote into its reply; whatever real reply is around it stays."""
-    if not has_tool_markup(text):
-        return text
-    text = _TOOL_TAG_RE.sub("", _TOOL_BLOCK_RE.sub("", text))
-    return re.sub(r"\n\s*\n+", "\n", text).strip()
-
-
 _SENTENCE_END = "。！？!?…～~」』）)\n"
 
 
@@ -1226,26 +1251,35 @@ TO_TRADITIONAL_PROMPT = (
     "只改字形和大陸用語（例如「内存」改成「記憶體」），不要增加、刪除或改寫任何內容，保持原本的條列格式；"
     "人名、暱稱、角色名字照原樣。只輸出轉換後的筆記，不要任何說明。\n\n{text}"
 )
+REPLY_TO_TRADITIONAL_PROMPT = (
+    "把下面這段聊天訊息轉成台灣慣用的繁體中文。\n"
+    "只改字形和大陸用語（例如「视频」改成「影片」、「软件」改成「軟體」），不要增加、刪除或改寫任何內容，"
+    "語氣、標點、換行都照原樣；:名字: 形式的表情、網址、人名、暱稱、角色名字照原樣。"
+    "只輸出轉換後的訊息，不要任何說明。\n\n{text}"
+)
 
 
-async def to_traditional(llm, text: str, user_name: str = "") -> str:
-    """Memory notes from models that slip into Simplified Chinese: ask the model once to convert them.
-    The result is used only if it is clearly the same note in Traditional Chinese; otherwise the original stays."""
+async def to_traditional(llm, text: str, user_name: str = "", reply: bool = False) -> str:
+    """Memory notes (or, with `reply`, a chat reply) from models that slip into Simplified Chinese: ask the model
+    once to convert them. The result is used only if it is clearly the same text in Traditional Chinese;
+    otherwise the original stays. Replies are converted from the first simplified character."""
     before = simplified_chars(text)
-    if before < SIMPLIFIED_THRESHOLD:
+    if before < (1 if reply else SIMPLIFIED_THRESHOLD):
         return text
+    what = "回覆" if reply else "記憶"
+    prompt = REPLY_TO_TRADITIONAL_PROMPT if reply else TO_TRADITIONAL_PROMPT
     try:
         out = strip_think(await llm.complete("", [{"role": "user", "content": [
-            text_part(TO_TRADITIONAL_PROMPT.replace("{text}", text))]}], max_tokens=max(2048, len(text) * 3)))
+            text_part(prompt.replace("{text}", text))]}], max_tokens=max(2048, len(text) * 3), temperature=0))
     except Exception as e:  # noqa: BLE001
-        log.warning("把 %s 的記憶轉成繁體失敗，先保留原文: %s", user_name, e)
+        log.warning("把 %s 的%s轉成繁體失敗，先保留原文: %s", user_name, what, e)
         return text
     after = simplified_chars(out)
     if not out or after >= before or not 0.7 <= len(out) / len(text) <= 1.4:
-        log.warning("把 %s 的記憶轉成繁體的結果不可靠（簡體字 %d → %d，長度 %d → %d），保留原文",
-                    user_name, before, after, len(text), len(out))
+        log.warning("把 %s 的%s轉成繁體的結果不可靠（簡體字 %d → %d，長度 %d → %d），保留原文",
+                    user_name, what, before, after, len(text), len(out))
         return text
-    log.info("%s 的記憶有 %d 個簡體字，已請模型轉成繁體（剩 %d 個）", user_name, before, after)
+    log.info("%s 的%s有 %d 個簡體字，已請模型轉成繁體（剩 %d 個）", user_name, what, before, after)
     return out
 
 

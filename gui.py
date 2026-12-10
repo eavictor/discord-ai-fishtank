@@ -857,7 +857,9 @@ class MainWindow(QMainWindow):
         f.addRow("圖片縮放長邊", self.b_img_side)
         self.b_video_frames = spin(0, 16, 1, " 張")
         self.b_video_frames.setSpecialValueText("不看影片")
-        self.b_video_frames.setToolTip("只能看圖的模型會收到平均分布的幾張截圖；能直接看影片的模型收到整段影片。")
+        self.b_video_frames.setToolTip("只能看圖的模型會收到平均分布的幾張截圖；能直接看影片的模型收到整段影片。\n"
+                                       "GIF 動圖（附件、Tenor / Giphy、GIF 貼圖）也照這個張數看；\n"
+                                       "設成「不看影片」時，動圖只看第一格。")
         f.addRow("影片截圖張數", self.b_video_frames)
         self.b_video_mb = spin(1, 500, 5, " MB")
         f.addRow("影片大小上限", self.b_video_mb)
