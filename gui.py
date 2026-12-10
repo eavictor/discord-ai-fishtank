@@ -1022,6 +1022,14 @@ class MainWindow(QMainWindow):
         f.addRow("每人記憶長度上限", self.m_max_chars)
         self.m_others = spin(0, 20)
         f.addRow("另外帶入幾位近期發言者的記憶", self.m_others)
+        self.m_keep_days = spin(0, 3650, 1, " 天")
+        self.m_keep_days.setSpecialValueText("不刪")
+        self.m_keep_days.setToolTip("每天整理記憶後，刪掉比這個天數更舊的訊息（剛好這個天數的不刪）。\n"
+                                    "下面的「每人一定保留」和還沒整理進記憶的訊息不會刪。設 0 = 永遠不刪。")
+        f.addRow("舊訊息超過幾天就刪", self.m_keep_days)
+        self.m_keep_msgs = spin(0, 10000, 10, " 則")
+        self.m_keep_msgs.setToolTip("每位使用者（和每個 bot）最新的這幾則訊息不管多舊都留著。")
+        f.addRow("每人一定保留最新幾則訊息", self.m_keep_msgs)
         self.m_prompt = QPlainTextEdit()
         f.addRow("整理記憶的提示詞", self.m_prompt)
         self.m_compress = QPlainTextEdit()
@@ -2039,6 +2047,8 @@ class MainWindow(QMainWindow):
         self.m_batch.setValue(m.batch_messages)
         self._update_next_merge_hint()
         self.m_max_chars.setValue(m.max_memory_chars)
+        self.m_keep_days.setValue(m.delete_messages_after_days)
+        self.m_keep_msgs.setValue(m.keep_messages_per_user)
         self.m_others.setValue(m.include_others)
         self.m_prompt.setPlainText(m.update_prompt)
         self.m_compress.setPlainText(m.compress_prompt)
@@ -2146,6 +2156,8 @@ class MainWindow(QMainWindow):
                     "max_note_chars": self.m_note_chars.value(),
                     "batch_messages": self.m_batch.value(),
                     "max_memory_chars": self.m_max_chars.value(),
+                    "delete_messages_after_days": self.m_keep_days.value(),
+                    "keep_messages_per_user": self.m_keep_msgs.value(),
                     "include_others": self.m_others.value(),
                     "update_prompt": self.m_prompt.toPlainText(),
                     "compress_prompt": self.m_compress.toPlainText(),

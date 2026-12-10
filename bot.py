@@ -560,6 +560,15 @@ class Hub:
                          f"{next_scheduled_time(mc.consolidate_time):%Y-%m-%d %H:%M}")
             except Exception:  # noqa: BLE001
                 log.exception("每日記憶整理失敗")
+            if mc.delete_messages_after_days > 0:
+                try:
+                    # after the merge, so what is deleted has already gone into the memories
+                    removed = await self.db.prune_messages(mc.keep_messages_per_user, mc.delete_messages_after_days)
+                    if removed:
+                        log.info("刪掉 %d 則超過 %d 天的舊訊息（每人最新 %d 則和還沒整理進記憶的都留著）",
+                                 removed, mc.delete_messages_after_days, mc.keep_messages_per_user)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("刪舊訊息失敗，下次整理時再試: %s", e)
             try:
                 await self.db.set_state(LAST_MERGE_KEY, str(time.time()))
             except Exception as e:  # noqa: BLE001

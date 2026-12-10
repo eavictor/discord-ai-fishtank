@@ -177,6 +177,8 @@ class MemoryConfig(BaseModel):
     max_memory_chars: int = 2000
     include_others: int = 3            # also inject memories of N other recent speakers
     batch_messages: int = 200          # messages per merge step; bigger backlogs are merged in several steps
+    keep_messages_per_user: int = 50   # after the daily merge: each person's newest N messages always stay
+    delete_messages_after_days: int = 30   # ...and older ones go once MORE than this many days old; 0 = keep all
     update_prompt: str = (
         "你是 Discord 群組裡角色們（{characters}）共用的記憶整理助手。角色們一直都在線上旁聽大家聊天。\n"
         "下面是角色們目前對使用者「{user}」的共同記憶筆記，以及要整合進去的新資料：角色們聊天時即時記下的筆記"

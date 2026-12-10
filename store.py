@@ -376,6 +376,35 @@ class Store:
         with self.Session.begin() as s:
             return s.execute(delete(Message).where(Message.message_id.in_(ids))).rowcount or 0
 
+    def prune_messages(self, keep_per_user: int, older_than_days: int, keep_unmerged: bool = True,
+                       now: float | None = None) -> int:
+        """Delete old messages: for every author (people and bots), their newest `keep_per_user` stay whatever
+        their age, and of the rest only those MORE than `older_than_days` days old go. With `keep_unmerged`,
+        a person's messages not yet merged into their memory stay too. older_than_days <= 0: nothing is deleted.
+        Returns how many were removed."""
+        if older_than_days <= 0:
+            return 0
+        cutoff = (now if now is not None else datetime.now(timezone.utc).timestamp()) - older_than_days * 86400
+        with self.Session() as s:
+            authors = list(s.scalars(select(Message.author_id).where(Message.created_at < cutoff).distinct()))
+        removed = 0
+        for author in authors:
+            with self.Session() as s:
+                conds = [Message.author_id == author, Message.created_at < cutoff]
+                if keep_per_user > 0:
+                    newest = list(s.scalars(select(Message.message_id).where(Message.author_id == author)
+                                            .order_by(Message.message_id.desc()).limit(keep_per_user)))
+                    if len(newest) < keep_per_user:
+                        continue   # fewer messages than are always kept
+                    conds.append(Message.message_id < min(newest))
+                if keep_unmerged:
+                    last = s.scalar(select(UserMemory.last_message_id).where(UserMemory.user_id == author)) or 0
+                    conds.append(Message.is_bot.is_(True) | (Message.message_id <= last))
+                ids = list(s.scalars(select(Message.message_id).where(*conds)))
+            for k in range(0, len(ids), 500):   # keep each IN (...) list small for every database
+                removed += self.delete_messages(ids[k:k + 500])
+        return removed
+
     def delete_messages_by_author(self, user_id: int) -> int:
         """Every stored message by this user (bot replies to them stay). Returns how many were removed."""
         with self.Session() as s:
