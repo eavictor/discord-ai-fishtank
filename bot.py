@@ -10,6 +10,7 @@ Every bot receives every message it can see, so the Hub makes sure each message 
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 from concurrent.futures import ThreadPoolExecutor
 import random
@@ -869,7 +870,10 @@ class FishtankBot(discord.Client):
             parts.append("- 想對這則訊息按表情反應時，在回覆最後加上 [反應: 😂]（一般表情或上面列出的 :名字: 都可以），"
                          "最多 3 個，不要每次都按。只想按反應、不想說話時，可以只輸出 [反應: …]。")
         if mem:
-            parts += ["", "# 你們對這些人的記憶（相關時自然運用，不要整段背出來）", mem]
+            parts += ["", "# 你們對這些人的記憶（相關時自然運用，不要整段背出來）",
+                      f"日期後面括號裡是這件事是跟哪個角色說的、或在哪個角色面前提到的（「群組」是在群組裡講的）。"
+                      f"標的角色沒有你「{persona.name}」的事是你從別的角色那裡聽來的，不要說成是對方親口跟你說的；"
+                      "沒有日期和角色標記的是比較舊的記憶，不確定是跟誰說的。", mem]
         if cfg.behavior.extra_instructions.strip():
             parts += ["", cfg.behavior.extra_instructions.strip()]
         parts += ["", "# 現在的任務"]
@@ -1366,29 +1370,82 @@ async def _update_all(store: AsyncStore, cfg: AppConfig, llms: LLMPool, characte
 MEMORY_DATE_RE = re.compile(r"\[(\d{4}-\d{2}-\d{2})\]")
 
 
+def _is_category(line: str) -> bool:
+    """A category line such as 【工作】: anything that isn't a "- " entry (blank lines aside)."""
+    return bool(line.strip()) and not line.lstrip().startswith("-")
+
+
 def cut_to_limit(text: str, max_chars: int) -> str:
-    """Last resort: drop whole lines, oldest first, until the note fits. Each memory line starts with the date it
-    was last mentioned ([YYYY-MM-DD]); lines without a date count as the oldest, and among lines of the same date
-    the lower ones go first. The lines that stay keep their order."""
+    """Last resort: drop whole entries, oldest first, until the note fits. Each entry starts with the date it
+    was last mentioned ([YYYY-MM-DD]); entries without a date count as the oldest, and among entries of the same
+    date the lower ones go first. Category lines (【工作】) are never dropped on their own: one goes when no entry
+    under it is left. The lines that stay keep their order."""
     text = text.strip()
     if len(text) <= max_chars:
         return text
     lines = text.splitlines()
+    entries = [i for i, line in enumerate(lines) if line.strip() and not _is_category(line)]
 
     def age(i: int) -> tuple[str, int]:
         m = MEMORY_DATE_RE.search(lines[i])
         return (m.group(1) if m else "", -i)
 
-    keep = set(range(len(lines)))
-    for i in sorted(range(len(lines)), key=age):
-        if len("\n".join(lines[j] for j in sorted(keep))) <= max_chars:
+    def render(keep: set[int]) -> str:
+        out: list[str] = []
+        category: str | None = None
+        for i, line in enumerate(lines):
+            if _is_category(line):
+                category = line
+            elif i in keep:
+                if category is not None:
+                    out.append(category)
+                    category = None
+                out.append(line)
+        return "\n".join(out).strip()
+
+    keep = set(entries)
+    for i in sorted(entries, key=age):
+        if len(render(keep)) <= max_chars:
             break
         keep.discard(i)
-    out = "\n".join(lines[j] for j in sorted(keep)).strip()
-    if out:
+    out = render(keep)
+    if out and len(out) <= max_chars:
         return out
-    newest = max(range(len(lines)), key=age)   # even the newest line alone is too long
-    return lines[newest][:max_chars].strip()
+    if not entries:
+        return text[:max_chars].strip()
+    newest = max(entries, key=age)   # even the newest entry alone (with its category) is too long
+    return render({newest})[:max_chars].strip()
+
+
+_TAG_FIRST_RE = re.compile(r"^(\s*-\s*)（([^）]*)）\s*(\[\d{4}-\d{2}-\d{2}\])\s*")
+_UNDATED_TAG_RE = re.compile(r"^(\s*-\s*)（[^）]*）\s*(?!\[\d{4}-\d{2}-\d{2}\])")
+_DATED_TAG_RE = re.compile(r"(\[\d{4}-\d{2}-\d{2}\])（([^）]*)）")
+
+
+def tidy_memory(text: str, characters: str = "") -> str:
+    """Keep the entry format the prompts ask for even when the model slips: the character tag goes right after
+    the date (- （A）[2026-12-05] x -> - [2026-12-05]（A）x), and an entry without a date has no tag.
+    A name in a tag that contains a character's name (a Discord display name such as 藍色大肥魚) becomes that
+    character's name, and repeated names are merged."""
+    names = sorted((n for n in characters.split("、") if n and n != "角色"), key=len, reverse=True)
+
+    def fix_tag(m: re.Match) -> str:
+        parts: list[str] = []
+        for part in re.split(r"[、,，/／]", m.group(2)):
+            part = part.strip()
+            part = next((n for n in names if n in part), part)
+            if part and part not in parts:
+                parts.append(part)
+        return f"{m.group(1)}（{'、'.join(parts)}）" if parts else m.group(1)
+
+    out = []
+    for line in text.splitlines():
+        line = _TAG_FIRST_RE.sub(r"\1\3（\2）", line)
+        line = _UNDATED_TAG_RE.sub(r"\1", line)
+        if names:
+            line = _DATED_TAG_RE.sub(fix_tag, line)
+        out.append(line)
+    return "\n".join(out).strip()
 
 
 async def fit_memory(llm, cfg: AppConfig, characters: str, user_name: str, text: str) -> str:
@@ -1396,6 +1453,7 @@ async def fit_memory(llm, cfg: AppConfig, characters: str, user_name: str, text:
     and if it is still too long, drop the lines at the end that do not fit."""
     mc = cfg.memory
     limit = mc.max_memory_chars
+    text = tidy_memory(text, characters)
     for attempt in range(1, COMPRESS_TRIES + 1):
         if len(text) <= limit:
             return text
@@ -1413,6 +1471,7 @@ async def fit_memory(llm, cfg: AppConfig, characters: str, user_name: str, text:
             continue
         if mc.force_traditional:
             out = await to_traditional(llm, out, user_name)
+        out = tidy_memory(out, characters)
         log.info("已精簡 %s 的記憶：%d → %d 字（上限 %d）", user_name, len(text), len(out), limit)
         text = out
     if len(text) > limit:
@@ -1437,13 +1496,34 @@ async def _shrink_user(store: AsyncStore, cfg: AppConfig, llms: LLMPool, charact
     return False
 
 
+def _speaker(row: MessageRow, ids: dict[int, str]) -> str:
+    if not row.is_bot:
+        return row.author_name
+    if row.author_id in ids:
+        return f"{ids[row.author_id]}（角色）"
+    return f"{row.author_name}（其他機器人，不是角色）"
+
+
+def persona_ids(cfg: AppConfig) -> dict[int, str]:
+    """Each character's Discord user id -> character name, read from its token (the token's first part is the
+    bot's user id in base64), so the merge can name the characters even when the bots aren't running."""
+    out: dict[int, str] = {}
+    for p in cfg.personas:
+        first = p.discord_token.strip().split(".")[0]
+        try:
+            out[int(base64.b64decode(first + "=" * (-len(first) % 4)).decode())] = p.name
+        except (ValueError, UnicodeDecodeError):
+            continue
+    return out
+
+
 async def _merge_user(store: AsyncStore, cfg: AppConfig, llms: LLMPool, character_names: list[str],
                       user_id: int, user_name: str) -> bool:
     """Work through the user's backlog in batches, oldest first. Each batch is written only if the note is
     still the one it started from; if someone saved an edit meanwhile, that batch is redone on top of it."""
     mc = cfg.memory
     llm = llms.get(cfg.provider_for("memory"))
-    characters = "、".join(character_names) or "角色"
+    ids = persona_ids(cfg)
     updated = False
     for _ in range(MAX_BATCHES):
         for attempt in range(1, MEMORY_RETRIES + 1):
@@ -1453,6 +1533,11 @@ async def _merge_user(store: AsyncStore, cfg: AppConfig, llms: LLMPool, characte
             notes = await store.notes_for(user_id)
             if not rows and not notes:
                 return updated
+            names = [*character_names]   # plus characters that spoke or wrote notes back then but aren't on now
+            for n in [*(ids.get(r.author_id) for r in rows if r.is_bot), *(n.written_by for n in notes)]:
+                if n and n not in names:
+                    names.append(n)
+            characters = "、".join(names) or "角色"
             data = []
             if notes:
                 data.append("### 角色們聊天時即時記下的筆記（括號內是記下的角色；約定、承諾要保留是跟哪個角色）\n" + "\n".join(
@@ -1460,7 +1545,7 @@ async def _merge_user(store: AsyncStore, cfg: AppConfig, llms: LLMPool, characte
                     for n in notes))
             if rows:
                 data.append("### 這段期間的訊息\n" + "\n".join(
-                    f"[{datetime.fromtimestamp(r.created_at):%Y-%m-%d %H:%M}] {r.author_name}: {r.content}"
+                    f"[{datetime.fromtimestamp(r.created_at):%Y-%m-%d %H:%M}] {_speaker(r, ids)}: {r.content}"
                     for r in rows))
             prompt = fill_template(mc.update_prompt, {
                 "characters": characters, "persona": characters, "user": user_name, "max_chars": mc.max_memory_chars,

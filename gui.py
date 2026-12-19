@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 
 from bot import next_scheduled_time, update_memories
 from log_setup import setup_logging
-from config import (AppConfig, BehaviorConfig, McpServerConfig, PersonaConfig, ProviderConfig, load_config,
+from config import (AppConfig, BehaviorConfig, McpServerConfig, MemoryConfig, PersonaConfig, ProviderConfig, load_config,
                     new_persona_id, save_config)
 from mcp_tools import probe as mcp_probe
 from llm import LLMClient, LLMPool, strip_think, text_part
@@ -600,7 +600,7 @@ class MainWindow(QMainWindow):
                                   "影片截圖超過時會拼成一張；不知道就留「不限」，伺服器拒收時會自動照它說的上限重送。")
         form.addRow("每次最多幾張圖", self.p_max_img)
         self.p_video = QCheckBox("這個模型能直接看整段影片（只有 OpenAI 類型；不勾 = 改送幾張影片截圖）")
-        self.p_video.setToolTip("Gemini、Qwen-VL（vLLM）、TensorFold v1.4.1 以上（/v1/models 的 input_types 有 video）\n"
+        self.p_video.setToolTip("Gemini、Qwen-VL（vLLM）、Basalt、TensorFold v1.4.1 以上（/v1/models 的 input_types 有 video）\n"
                                 "等支援 video_url 的伺服器才勾。\n"
                                 "大部分本機伺服器和 Anthropic 不收影片，不勾就好：影片會截幾張畫面當圖片送。\n"
                                 "勾了但伺服器拒收時，會自動改送截圖重試。")
@@ -957,6 +957,11 @@ class MainWindow(QMainWindow):
         self.b_lang_remind.setPlainText(d.language_reminder)
         self.b_lang_remind_others.setPlainText(d.language_reminder_others)
 
+    def _reset_memory_prompts(self) -> None:
+        d = MemoryConfig()
+        self.m_prompt.setPlainText(d.update_prompt)
+        self.m_compress.setPlainText(d.compress_prompt)
+
     def _persona_from_form(self) -> PersonaConfig:
         pid = self._personas[self._pers_idx].id if 0 <= self._pers_idx < len(self._personas) else new_persona_id()
         return PersonaConfig(
@@ -1268,6 +1273,10 @@ class MainWindow(QMainWindow):
         self.m_compress = QPlainTextEdit()
         self.m_compress.setMaximumHeight(120)
         f.addRow("記憶超過上限時\n精簡用的提示詞", self.m_compress)
+        prompt_reset = QPushButton("恢復預設")
+        prompt_reset.setToolTip("把上面兩個提示詞換回程式內建的預設（新版格式：類別一行、一件事一條、標日期和角色）。")
+        prompt_reset.clicked.connect(self._reset_memory_prompts)
+        f.addRow("", prompt_reset)
         f.addRow(hint("提示詞可用的變數：{characters}（所有角色名字） {user} {max_chars} {memory} "
                       "{messages}（即時筆記＋這段期間的訊息，只有整理用）{length}（目前字數，只有精簡用）\n"
                       "每條記憶開頭會標上最後一次提到的日期。整理好的記憶超過長度上限時，會請模型精簡，最多試兩次："
