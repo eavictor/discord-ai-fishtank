@@ -216,6 +216,21 @@ Channels where the bot lacks View Channels or Send Messages are skipped silently
 | `config.py` | 設定結構與 YAML 讀寫 |
 | `log_setup.py` | log 設定（畫面與 `fishtank.log`） |
 | `config_example.yaml` | 範例設定（大肥魚、大小姐、Grok、豆包、Gemini 五個角色，不含 token / key） |
+| `requirements.txt` | 需要的 Python 套件（`setup.cmd` 會照這份安裝） |
+| `SEARXNG.md` | 用 Docker Compose 架 SearXNG（給 `web_search` 用）的教學 |
+| `SEARXNG_FNOS.md` | 在飛牛OS（fnOS）上架 SearXNG 的教學，用同一份 compose |
+| `.gitignore` | 不進 git 的檔案：虛擬環境、含 token / key 的設定、資料庫、log、匯出的記憶、MCP log |
+
+執行後會產生這些檔案（都不進 git）：
+
+| 檔案 | 用途 |
+| --- | --- |
+| `config.yaml` | 你的設定，GUI 存檔時寫入；含 token、API key，不要分享 |
+| `fishtank.db`（`-wal`、`-shm`） | 預設的 SQLite 資料庫：訊息記錄、使用者記憶、即時筆記、排程狀態 |
+| `fishtank.log`（`.1`～`.3`） | 程式的 log，滿 2 MB 換新檔，舊的留 3 份 |
+| `記憶匯出_*.json` / `記憶匯出_*.md` | 從 GUI 匯出的使用者記憶，含個人資料 |
+| `mcp_logs\` | 本機 MCP 伺服器的錯誤訊息，每台伺服器一個檔 |
+| `.venv\` | `setup.cmd` 建立的 Python 虛擬環境 |
 
 ## 資料庫
 
