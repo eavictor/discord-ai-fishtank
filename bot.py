@@ -30,6 +30,7 @@ from llm import LLMPool, has_tool_markup, image_part, strip_think, strip_tool_ma
 from media import (Transcriber, download, is_audio, is_image, is_video, numbered_sheet, prepare_animated,
                    prepare_image, prepare_video, video_media_type)
 from store import LIMIT_UNIT_NAMES, LIMIT_UNITS, AsyncStore, MessageRow, Store
+from mcp_tools import McpManager
 from websearch import WebTools, extract_urls
 
 log = logging.getLogger(__name__)
@@ -112,6 +113,7 @@ class Hub:
         self.bots: dict[int, FishtankBot] = {}            # discord user id -> bot (once ready)
         self.transcriber = Transcriber(cfg.transcription)
         self.web = WebTools(cfg.web)
+        self.mcp = McpManager(cfg.mcp_servers)               # connects to each MCP server on first use
         self.http_session: aiohttp.ClientSession | None = None
         self.last_interject: dict[int, float] = {}        # channel id -> any character interjected
         self._handled: _Bounded = _Bounded(5000)          # message ids already dispatched
@@ -149,6 +151,7 @@ class Hub:
             self.http_session = None
         await self.transcriber.close()
         await self.web.close()
+        await self.mcp.close()
         self.db.close()
         self._video_pool.shutdown(wait=False, cancel_futures=True)
 
@@ -159,6 +162,7 @@ class Hub:
             self.spawn(old.close())
         self.cfg = cfg
         self.web.cfg = cfg.web
+        self.mcp.apply(cfg.mcp_servers)
         for b in self.bots.values():
             b.cfg = cfg
         log.info("設定已套用")
@@ -1043,10 +1047,18 @@ class FishtankBot(discord.Client):
                     rounds = max(rounds, cfg.web.tool_rounds)
                 if self._use_memory_tool(interject):
                     tools.append(REMEMBER_TOOL)
+                if persona.mcp_servers and not interject and self._provider_tools_ok(interject):
+                    # MCP tools only when someone talks to this character, not when it chimes in by itself
+                    mcp_specs = await self.hub.mcp.tool_specs(persona.mcp_servers)
+                    if mcp_specs:
+                        tools += mcp_specs
+                        rounds = max(rounds, cfg.web.tool_rounds)
 
                 async def handle_tool(name: str, args: dict) -> str:
                     if name == "remember":
                         return await self._remember(args, message, history)
+                    if self.hub.mcp.owns(name):
+                        return await self.hub.mcp.call(name, args, persona.mcp_servers)
                     return await web.run_tool(name, args)
 
                 kwargs = {"tools": tools, "tool_handler": handle_tool, "max_tool_rounds": rounds} if tools else {}

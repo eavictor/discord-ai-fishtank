@@ -106,6 +106,22 @@ class PersonaConfig(BaseModel):
     error_reply: str = ""   # what this character says when a reply fails; "" = the shared one on the behaviour page
     # optional Discord permissions put in this character's invite link (the required ones are always included)
     invite_permissions: list[str] = Field(default_factory=lambda: ["embed_links", "add_reactions"])
+    mcp_servers: list[str] = Field(default_factory=list)   # names of the MCP servers this character may use
+
+
+class McpServerConfig(BaseModel):
+    """An MCP server whose tools characters may use (each character picks which servers)."""
+    name: str = "新 MCP 伺服器"
+    enabled: bool = True
+    transport: str = "stdio"               # stdio = start a program; http = Streamable HTTP URL; sse = older SSE URL
+    command: str = ""                      # stdio: the program, e.g. npx / uvx / python
+    args: list[str] = Field(default_factory=list)
+    env: dict[str, str] = Field(default_factory=dict)       # stdio: extra environment variables (API keys…)
+    cwd: str = ""                          # stdio: working folder; "" = the program folder
+    url: str = ""                          # http / sse
+    headers: dict[str, str] = Field(default_factory=dict)   # http / sse, e.g. Authorization
+    allowed_tools: list[str] = Field(default_factory=list)  # only these tools are offered; empty = all
+    timeout: float = 60.0                  # seconds one tool call may take
 
 
 class DiscordConfig(BaseModel):
@@ -214,6 +230,7 @@ class AppConfig(BaseModel):
     routing: RoutingConfig = Field(default_factory=RoutingConfig)
     transcription: TranscriptionConfig = Field(default_factory=TranscriptionConfig)
     web: WebConfig = Field(default_factory=WebConfig)
+    mcp_servers: list[McpServerConfig] = Field(default_factory=list)
     personas: list[PersonaConfig] = Field(default_factory=lambda: [PersonaConfig()])
     behavior: BehaviorConfig = Field(default_factory=BehaviorConfig)
     interject: InterjectConfig = Field(default_factory=InterjectConfig)

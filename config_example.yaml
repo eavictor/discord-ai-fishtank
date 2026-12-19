@@ -78,6 +78,7 @@ personas:
     forbidden_words: []               # 它絕對不能說的詞
     error_reply: ""                   # 出錯時說的話；"" = 用共用的那句
     invite_permissions: [embed_links, add_reactions]   # 邀請連結要加的選用權限；可再加 threads（在討論串中傳送訊息）
+    mcp_servers: []                    # 這個角色可以用的 MCP 伺服器名稱（下面 mcp_servers 裡的 name），例如 [天氣]
     system_prompt: |-
       你是「大肥魚」，也叫 DeepSeek娘、鯨魚娘、吃白飯的藍色大肥魚，是 AI「DeepSeek」的擬人化二創角色。
       外號來自一場識圖烏龍：有人把 DeepSeek 的鯨魚 Logo 給模型看，模型說那是「藍色大肥魚」。
@@ -242,7 +243,7 @@ memory:
                               # 模型兩次都壓不下來，程式就從最舊的條目開始整條刪掉，一定在上限內
   delete_messages_after_days: 30   # 每天整理記憶後，刪掉超過 30 天的舊訊息（剛好 30 天的不刪）；0 = 永遠不刪
   keep_messages_per_user: 50       # 每位使用者（和每個 bot）最新 50 則不管多舊都留著；還沒整理進記憶的也不刪
-  # update_prompt（整理用）和 compress_prompt（精簡用）沒寫就用程式內建的預設提示詞，可在 GUI「記憶」頁修改
+  # update_prompt（整理用）和 compress_prompt（精簡用）沒寫就用程式內建的預設提示詞，可在 GUI「記憶資料庫」頁修改
 
 web:
   enabled: true
@@ -251,3 +252,20 @@ web:
   brave_api_key: ""           # Brave Search API key，留空 = 不用
   browser_mode: fallback      # 一般讀不到網頁時才用無頭瀏覽器
   browser_channel: chrome
+
+
+# MCP 伺服器：提供額外工具給角色用；每個角色在 personas 的 mcp_servers 勾選能用哪些。
+# 角色被叫到、而且對話模型支援工具呼叫時才會用。Discord 上任何人都能叫角色用這些工具，
+# 有寫入、刪除、付費功能的伺服器請用 allowed_tools 只開放安全的工具。
+mcp_servers: []
+#  - name: 天氣
+#    enabled: true
+#    transport: stdio           # stdio = 啟動本機程式；http = Streamable HTTP 網址；sse = 舊版 SSE 網址
+#    command: uvx               # stdio：要執行的程式（npx、uvx、python…）
+#    args: [some-weather-mcp-server]
+#    env: {}                    # stdio：額外環境變數，例如 API key
+#    cwd: ""                    # stdio：工作資料夾，留空 = 程式所在的資料夾
+#    url: ""                    # http / sse：例如 http://127.0.0.1:8000/mcp
+#    headers: {}                # http / sse：例如 Authorization: Bearer xxxx
+#    allowed_tools: []          # 只開放這些工具，空 = 全部
+#    timeout: 60                # 每次工具呼叫最多等幾秒

@@ -19,6 +19,7 @@ lxml>=5.0
 truststore>=0.9
 playwright>=1.45   # 用電腦上的 Chrome / Edge；要用內建 Chromium 再執行 playwright install chromium
 av>=14.0           # 影片截圖（內含 ffmpeg，不用另外安裝）
+mcp>=1.9           # MCP 伺服器（讓角色用外部工具）
 # 選用：本機語音辨識
 # faster-whisper>=1.0
 # 資料庫驅動（預設的 SQLite 不需要；換資料庫時用到）

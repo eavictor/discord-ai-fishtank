@@ -21,7 +21,9 @@ from PySide6.QtWidgets import (
 
 from bot import next_scheduled_time, update_memories
 from log_setup import setup_logging
-from config import AppConfig, BehaviorConfig, PersonaConfig, ProviderConfig, load_config, new_persona_id, save_config
+from config import (AppConfig, BehaviorConfig, McpServerConfig, PersonaConfig, ProviderConfig, load_config,
+                    new_persona_id, save_config)
+from mcp_tools import probe as mcp_probe
 from llm import LLMClient, LLMPool, strip_think, text_part
 from runner import AsyncJob, BotRunner, FutureBridge
 from memory_export import ImportError_, export_memories, load_json
@@ -146,6 +148,8 @@ class MainWindow(QMainWindow):
         self._prov_idx = -1
         self._personas: list[PersonaConfig] = []
         self._pers_idx = -1
+        self._mcps: list[McpServerConfig] = []
+        self._mcp_idx = -1
         self._loading = False
         self._status: dict[str, str] = {}   # persona id -> last status
 
@@ -158,9 +162,10 @@ class MainWindow(QMainWindow):
                             (self._build_routing_tab(), "模型分配 / 語音"),
                             (self._build_persona_tab(), "角色"),
                             (self._build_behavior_tab(), "行為 / 插話"),
-                            (self._build_memory_tab(), "記憶"),
-                            (self._build_user_memory_tab(), "使用者限制 / 記憶"),
-                            (self._build_web_tab(), "網路搜尋")):
+                            (self._build_web_tab(), "網路搜尋"),
+                            (self._build_mcp_tab(), "MCP"),
+                            (self._build_memory_tab(), "記憶資料庫"),
+                            (self._build_user_memory_tab(), "使用者限制 / 記憶")):
             self.tabs.addTab(scrolled(page), title)
         self.tabs.currentChanged.connect(self._on_tab_changed)
 
@@ -316,6 +321,221 @@ class MainWindow(QMainWindow):
             "邀請連結權限至少需要：View Channels、Send Messages、Read Message History、Send Messages in Threads。\n"
             "頻道 ID：Discord 設定 → 進階 → 開發者模式，然後對頻道按右鍵「複製頻道 ID」。"))
         return w
+
+    # ======================================================== MCP tab ====
+    def _build_mcp_tab(self) -> QWidget:
+        w = QWidget()
+        outer = QHBoxLayout(w)
+        left = QVBoxLayout()
+        self.m_list = QListWidget()
+        self.m_list.currentRowChanged.connect(self._on_mcp_row)
+        left.addWidget(self.m_list, 1)
+        row = QHBoxLayout()
+        for label, fn in (("新增", self._add_mcp), ("複製", self._dup_mcp), ("刪除", self._del_mcp)):
+            b = QPushButton(label)
+            b.clicked.connect(fn)
+            row.addWidget(b)
+        left.addLayout(row)
+        outer.addLayout(left, 1)
+
+        right = QWidget()
+        form = QFormLayout(right)
+        self.mc_name = QLineEdit()
+        self.mc_name.textEdited.connect(self._on_mcp_name_edited)
+        form.addRow("名稱", self.mc_name)
+        self.mc_enabled = QCheckBox("啟用")
+        form.addRow("", self.mc_enabled)
+        self.mc_type = QComboBox()
+        self.mc_type.addItem("本機程式（stdio）", "stdio")
+        self.mc_type.addItem("網址（Streamable HTTP）", "http")
+        self.mc_type.addItem("網址（舊版 SSE）", "sse")
+        self.mc_type.currentIndexChanged.connect(self._mcp_type_changed)
+        form.addRow("連線方式", self.mc_type)
+        self.mc_cmd = QLineEdit()
+        self.mc_cmd.setPlaceholderText("例如 npx、uvx、python 或程式的完整路徑")
+        form.addRow("啟動指令", self.mc_cmd)
+        self.mc_args = mono(QPlainTextEdit())
+        self.mc_args.setPlaceholderText("一行一個參數，例如：\n-y\n@modelcontextprotocol/server-everything")
+        self.mc_args.setMaximumHeight(80)
+        form.addRow("參數", self.mc_args)
+        self.mc_env = mono(QPlainTextEdit())
+        self.mc_env.setPlaceholderText("YAML，例如：\nAPI_KEY: xxxx")
+        self.mc_env.setMaximumHeight(70)
+        form.addRow("環境變數", self.mc_env)
+        self.mc_cwd = QLineEdit()
+        self.mc_cwd.setPlaceholderText("留空 = 程式所在的資料夾")
+        form.addRow("工作資料夾", self.mc_cwd)
+        self.mc_url = QLineEdit()
+        self.mc_url.setPlaceholderText("例如 http://127.0.0.1:8000/mcp")
+        form.addRow("網址", self.mc_url)
+        self.mc_headers = mono(QPlainTextEdit())
+        self.mc_headers.setPlaceholderText("YAML，例如：\nAuthorization: Bearer xxxx")
+        self.mc_headers.setMaximumHeight(70)
+        form.addRow("額外 headers", self.mc_headers)
+        self.mc_tools = QLineEdit()
+        self.mc_tools.setPlaceholderText("留空 = 全部開放；只想開放部分工具就填工具名稱，用逗號分隔")
+        form.addRow("只開放這些工具", self.mc_tools)
+        self.mc_timeout = dspin(5, 600, 5, 0, " 秒")
+        form.addRow("每次工具呼叫最長", self.mc_timeout)
+        test = QPushButton("測試連線（列出工具）")
+        test.clicked.connect(self._test_mcp)
+        form.addRow("", test)
+        form.addRow(hint("MCP 伺服器提供額外的工具（查資料、操作其他服務…）給角色用。在這裡加伺服器，"
+                         "再到「角色」頁勾選每個角色可以用哪些。\n"
+                         "角色被叫到、而且對話模型支援工具呼叫時才會用（自己插話時不用）；工具次數上限和網路搜尋共用"
+                         "「網路搜尋」頁的設定。伺服器在第一次用到時才啟動，之後保持連線。\n"
+                         "Discord 上的任何人都能叫角色用這些工具，有寫入、刪除、付費功能的伺服器請用「只開放這些工具」限制。\n"
+                         "本機程式的錯誤訊息記在程式資料夾的 mcp_logs。"))
+        outer.addWidget(right, 3)
+        self.mc_form = right
+        self._mcp_type_changed()
+        return w
+
+    def _mcp_type_changed(self, *_args) -> None:
+        stdio = self.mc_type.currentData() == "stdio"
+        for widget in (self.mc_cmd, self.mc_args, self.mc_env, self.mc_cwd):
+            widget.setEnabled(stdio)
+        for widget in (self.mc_url, self.mc_headers):
+            widget.setEnabled(not stdio)
+
+    def _mcp_from_form(self) -> McpServerConfig:
+        def parse_yaml(edit: QPlainTextEdit, what: str) -> dict:
+            txt = edit.toPlainText().strip()
+            if not txt:
+                return {}
+            data = yaml.safe_load(txt)
+            if not isinstance(data, dict):
+                raise ValueError(f"{what} 必須是 YAML 的 key: value 格式")
+            return {str(k): str(v) for k, v in data.items()}
+
+        return McpServerConfig(
+            name=self.mc_name.text().strip() or "未命名",
+            enabled=self.mc_enabled.isChecked(),
+            transport=self.mc_type.currentData(),
+            command=self.mc_cmd.text().strip(),
+            args=[a.strip() for a in self.mc_args.toPlainText().splitlines() if a.strip()],
+            env=parse_yaml(self.mc_env, "環境變數"),
+            cwd=self.mc_cwd.text().strip(),
+            url=self.mc_url.text().strip(),
+            headers=parse_yaml(self.mc_headers, "額外 headers"),
+            allowed_tools=[t.strip() for t in self.mc_tools.text().replace("，", ",").split(",") if t.strip()],
+            timeout=self.mc_timeout.value(),
+        )
+
+    def _mcp_to_form(self, m: McpServerConfig | None) -> None:
+        self.mc_form.setEnabled(m is not None)
+        m = m or McpServerConfig(name="")
+        self.mc_name.setText(m.name)
+        self.mc_enabled.setChecked(m.enabled)
+        self.mc_type.setCurrentIndex(max(0, self.mc_type.findData(m.transport)))
+        self.mc_cmd.setText(m.command)
+        self.mc_args.setPlainText("\n".join(m.args))
+        self.mc_env.setPlainText(yaml.safe_dump(m.env, allow_unicode=True) if m.env else "")
+        self.mc_cwd.setText(m.cwd)
+        self.mc_url.setText(m.url)
+        self.mc_headers.setPlainText(yaml.safe_dump(m.headers, allow_unicode=True) if m.headers else "")
+        self.mc_tools.setText(", ".join(m.allowed_tools))
+        self.mc_timeout.setValue(m.timeout)
+        self._mcp_type_changed()
+
+    def _commit_mcp(self) -> None:
+        if 0 <= self._mcp_idx < len(self._mcps):
+            self._mcps[self._mcp_idx] = self._mcp_from_form()
+
+    def _on_mcp_row(self, row: int) -> None:
+        if self._loading:
+            return
+        try:
+            self._commit_mcp()
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "格式錯誤", str(e))
+        self._mcp_idx = row
+        self._mcp_to_form(self._mcps[row] if 0 <= row < len(self._mcps) else None)
+
+    def _on_mcp_name_edited(self, text: str) -> None:
+        item = self.m_list.currentItem()
+        if item:
+            item.setText(text)
+        if 0 <= self._mcp_idx < len(self._mcps):
+            old, new = self._mcps[self._mcp_idx].name, text.strip()
+            self._mcps[self._mcp_idx] = self._mcps[self._mcp_idx].model_copy(update={"name": new})
+            self._commit_persona()   # characters that use it follow the new name
+            self._personas = [p.model_copy(update={"mcp_servers": [new if n == old else n for n in p.mcp_servers]})
+                              for p in self._personas]
+            self._refresh_persona_mcp()
+
+    def _add_mcp(self, m: McpServerConfig | None = None) -> None:
+        self._commit_mcp()
+        names = {x.name for x in self._mcps}
+        m = m or McpServerConfig()
+        base, i = m.name, 2
+        while m.name in names:
+            m = m.model_copy(update={"name": f"{base}-{i}"})
+            i += 1
+        self._mcps.append(m)
+        self.m_list.addItem(m.name)
+        self.m_list.setCurrentRow(len(self._mcps) - 1)
+        self._refresh_persona_mcp()
+
+    def _dup_mcp(self) -> None:
+        if 0 <= self._mcp_idx < len(self._mcps):
+            self._commit_mcp()
+            self._add_mcp(self._mcps[self._mcp_idx].model_copy(deep=True))
+
+    def _del_mcp(self) -> None:
+        row = self._mcp_idx
+        if not (0 <= row < len(self._mcps)):
+            return
+        name = self._mcps[row].name
+        if QMessageBox.question(self, "刪除", f"刪除 MCP 伺服器「{name}」？\n用它的角色會自動取消勾選。") != QMessageBox.Yes:
+            return
+        self._loading = True
+        del self._mcps[row]
+        self.m_list.takeItem(row)
+        self._loading = False
+        self._mcp_idx = -1
+        self.m_list.setCurrentRow(min(row, len(self._mcps) - 1))
+        self._on_mcp_row(self.m_list.currentRow())
+        self._commit_persona()
+        self._personas = [p.model_copy(update={"mcp_servers": [n for n in p.mcp_servers if n != name]})
+                          for p in self._personas]
+        self._refresh_persona_mcp()
+
+    def _test_mcp(self) -> None:
+        try:
+            m = self._mcp_from_form()
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "格式錯誤", str(e))
+            return
+
+        def done(result, error):
+            if error:
+                QMessageBox.critical(self, "連線失敗", f"{type(error).__name__}: {error}")
+                return
+            tools, err = result
+            if err:
+                QMessageBox.critical(self, "連線失敗", err)
+                return
+            lines = [f"• {n}" + (f"：{d}" if d else "") for n, d in tools]
+            shown = [n for n, _ in tools if not m.allowed_tools or n in m.allowed_tools]
+            QMessageBox.information(self, "連線成功", f"有 {len(tools)} 個工具，開放給角色的有 {len(shown)} 個：\n\n"
+                                    + "\n".join(lines[:60]) + ("\n…" if len(lines) > 60 else ""))
+
+        AsyncJob(lambda: mcp_probe(m), done)
+
+    def _refresh_persona_mcp(self) -> None:
+        """The character page's MCP checklist: one item per server, checked for the current character."""
+        current = set(self._personas[self._pers_idx].mcp_servers) if 0 <= self._pers_idx < len(self._personas) else set()
+        self.a_mcp.blockSignals(True)
+        self.a_mcp.clear()
+        for m in self._mcps:
+            item = QListWidgetItem(m.name if m.enabled else f"{m.name}（未啟用）")
+            item.setData(Qt.UserRole, m.name)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked if m.name in current else Qt.Unchecked)
+            self.a_mcp.addItem(item)
+        self.a_mcp.blockSignals(False)
+        self.a_mcp_empty.setVisible(not self._mcps)
 
     # =================================================== provider tab ====
     def _build_provider_tab(self) -> QWidget:
@@ -714,6 +934,12 @@ class MainWindow(QMainWindow):
         self.a_error = QLineEdit()
         self.a_error.setPlaceholderText("留空 = 用「行為 / 插話」頁的共用句子（{name} 會換成角色名字）")
         form.addRow("出錯時說的話", self.a_error)
+        self.a_mcp = QListWidget()
+        self.a_mcp.setMaximumHeight(90)
+        self.a_mcp.setToolTip("勾選的 MCP 伺服器的工具，這個角色被叫到時可以用（伺服器在「MCP」頁設定）")
+        form.addRow("可用的 MCP 伺服器", self.a_mcp)
+        self.a_mcp_empty = hint("還沒有 MCP 伺服器，到「MCP」頁新增。")
+        form.addRow("", self.a_mcp_empty)
         self.a_prompt = QPlainTextEdit()
         form.addRow("角色描述\n（system prompt）", self.a_prompt)
         form.addRow(hint("鎖定時，回覆送出前會檢查：用了別人的口頭禪、禁止用語，或照抄別人最近說的話（連續 12 字以上），"
@@ -747,7 +973,9 @@ class MainWindow(QMainWindow):
             error_reply=self.a_error.text().strip(),
             catchphrases=[t.strip() for t in self.a_catch.text().replace("，", ",").replace("、", ",").split(",") if t.strip()],
             forbidden_words=[t.strip() for t in self.a_forbid.text().replace("，", ",").replace("、", ",").split(",") if t.strip()],
-            invite_permissions=[key for key, cb in self.a_perms.items() if cb.isChecked()])
+            invite_permissions=[key for key, cb in self.a_perms.items() if cb.isChecked()],
+            mcp_servers=[self.a_mcp.item(i).data(Qt.UserRole) for i in range(self.a_mcp.count())
+                         if self.a_mcp.item(i).checkState() == Qt.Checked])
 
     def _persona_to_form(self, p: PersonaConfig | None) -> None:
         self.a_form.setEnabled(p is not None)
@@ -769,6 +997,11 @@ class MainWindow(QMainWindow):
             cb.setChecked(key in p.invite_permissions)
             cb.blockSignals(False)
         self._update_invite()
+        self.a_mcp.blockSignals(True)
+        for i in range(self.a_mcp.count()):
+            item = self.a_mcp.item(i)
+            item.setCheckState(Qt.Checked if item.data(Qt.UserRole) in p.mcp_servers else Qt.Unchecked)
+        self.a_mcp.blockSignals(False)
 
     def _update_invite(self) -> None:
         perms = invite_permissions([key for key, cb in self.a_perms.items() if cb.isChecked()])
@@ -1959,6 +2192,12 @@ class MainWindow(QMainWindow):
         self.p_list.addItems([p.name for p in self._providers])
         self._prov_idx = -1
 
+        self._mcps = [m.model_copy(deep=True) for m in cfg.mcp_servers]
+        self.m_list.clear()
+        self.m_list.addItems([m.name for m in self._mcps])
+        self._mcp_idx = -1
+        self._refresh_persona_mcp()
+
         self._personas = [p.model_copy(deep=True) for p in cfg.personas]
         self.a_list.clear()
         self.a_list.addItems([p.name for p in self._personas])
@@ -1968,6 +2207,8 @@ class MainWindow(QMainWindow):
 
         self.p_list.setCurrentRow(0 if self._providers else -1)
         self._on_provider_row(self.p_list.currentRow())
+        self.m_list.setCurrentRow(0 if self._mcps else -1)
+        self._on_mcp_row(self.m_list.currentRow())
         self.a_list.setCurrentRow(0 if self._personas else -1)
         self._on_persona_row(self.a_list.currentRow())
 
@@ -2059,6 +2300,11 @@ class MainWindow(QMainWindow):
         try:
             self._commit_provider()
             self._commit_persona()
+            self._commit_mcp()
+            mnames = [m.name for m in self._mcps]
+            mdup = {n for n in mnames if mnames.count(n) > 1}
+            if mdup:
+                raise ValueError(f"MCP 伺服器名稱重複：{', '.join(mdup)}")
             names = [p.name for p in self._providers]
             dup = {n for n in names if names.count(n) > 1}
             if dup:
@@ -2098,6 +2344,7 @@ class MainWindow(QMainWindow):
                     "transcribe_all": self.t_all.isChecked(),
                 },
                 "personas": [p.model_dump() for p in self._personas],
+                "mcp_servers": [m.model_dump() for m in self._mcps],
                 "web": {
                     "enabled": self.w_enabled.isChecked(),
                     "search_enabled": self.w_search.isChecked(),

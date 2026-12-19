@@ -12,3 +12,5 @@ fishtank.log*
 # 匯出的使用者記憶（含個人資料）
 記憶匯出_*.json
 記憶匯出_*.md
+# MCP 本機伺服器的錯誤訊息
+mcp_logs/
