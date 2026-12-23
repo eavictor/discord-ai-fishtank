@@ -14,6 +14,8 @@ import os
 import sys
 from pathlib import Path
 
+import tempfiles
+
 APP_DIR = Path(__file__).resolve().parent
 
 
@@ -62,6 +64,7 @@ def main() -> int:
     config_path = Path(args.config).resolve() if args.config else APP_DIR / "config.yaml"
     # keep config.yaml, the database and the log next to the program, wherever it is launched from
     os.chdir(APP_DIR)
+    tempfiles.clean_at_start(APP_DIR / "mcp_logs")
     if args.headless:
         return run_headless(config_path)
     return run_gui(config_path)

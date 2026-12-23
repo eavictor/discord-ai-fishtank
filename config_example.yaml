@@ -28,6 +28,16 @@ providers:
     max_images_per_request: 0          # 伺服器一次最多收幾張圖（例如 --vision-max-images）；0 = 不限
     supports_video: false              # 能直接收整段影片（video_url，例如 Basalt、TensorFold v1.4.1 以上）才改 true；false = 改送截圖
     supports_tools: true               # 能不能呼叫工具（即時記憶筆記、上網需要）
+  # 語音辨識服務的例子（把聲音變成文字；整段送出，不需要串流）。要用時拿掉 #，再把下面 transcription 的 mode 改成 provider
+  # - name: 語音辨識
+  #   type: openai
+  #   base_url: http://127.0.0.1:9000/v1
+  #   api_key: ""
+  #   model: ""
+  #   supports_vision: false
+  #   supports_tools: false
+  #   audio_api: transcriptions        # transcriptions = /v1/audio/transcriptions；chat = /v1/chat/completions 的 input_audio
+  #   audio_max_seconds: 600           # 錄音比這個長就切成幾段送；模型一次只能聽 30 秒就填 30
   - name: OpenAI
     type: openai
     base_url: https://api.openai.com/v1
@@ -252,11 +262,19 @@ web:
   brave_api_key: ""           # Brave Search API key，留空 = 不用
   browser_mode: fallback      # 一般讀不到網頁時才用無頭瀏覽器
   browser_channel: chrome
+  video_links: true           # 看使用者貼的影片連結（YouTube 等，用 yt-dlp）
+  video_max_minutes: 10       # 更長的影片連結只看標題和說明；更長的上傳影片、錄音不送去辨識語音
+
+# 語音辨識：聽語音訊息、音訊檔、影片的聲音
+transcription:
+  mode: disabled              # disabled = 不聽；provider = 用上面 providers 裡的服務；local = 本機 faster-whisper
+  provider: ""                # mode 是 provider 時，填服務的 name，例如 語音辨識
 
 
 # MCP 伺服器：提供額外工具給角色用；每個角色在 personas 的 mcp_servers 勾選能用哪些。
 # 角色被叫到、而且對話模型支援工具呼叫時才會用。Discord 上任何人都能叫角色用這些工具，
-# 有寫入、刪除、付費功能的伺服器請用 allowed_tools 只開放安全的工具。
+# 有寫入、刪除、付費功能的伺服器請用 allowed_tools 只開放安全的工具，或用 user_mode 限制誰可以用。
+mcp_callback_port: 47813        # 登入 MCP 服務時瀏覽器回到程式用的埠；改了要重新登入 MCP 服務，各服務登記的回呼網址也要改
 mcp_servers: []
 #  - name: 天氣
 #    enabled: true
@@ -267,5 +285,14 @@ mcp_servers: []
 #    cwd: ""                    # stdio：工作資料夾，留空 = 程式所在的資料夾
 #    url: ""                    # http / sse：例如 http://127.0.0.1:8000/mcp
 #    headers: {}                # http / sse：例如 Authorization: Bearer xxxx
+#    oauth: false               # http / sse：需要登入的服務（Notion、GitHub、Gmail…）改 true，再到 GUI「MCP」頁按「登入」
+#    oauth_client_id: ""        # 留空 = 自動註冊；GitHub、Gmail 不支援，要填自己建立的 OAuth app
+#    oauth_client_secret: ""
+#    oauth_scope: ""            # 要求的權限，用空格分隔，留空 = 依 access 決定（不認得的服務 = 伺服器列出的全部）
+#    oauth_id: ""               # 登入時自動填，不用改（token 存在 mcp_tokens.json）
+#    access: read_write         # read_only = 只開放伺服器標明不會改資料的工具，登入時也只要求讀取權限
 #    allowed_tools: []          # 只開放這些工具，空 = 全部
+#    user_mode: all             # 誰可以用：all = 所有人；allow = 只有 allowed_users；block = 所有人，blocked_users 除外
+#    allowed_users: []          # 白名單，Discord 使用者 ID；allow 模式下留空 = 沒有人能用
+#    blocked_users: []          # 黑名單，Discord 使用者 ID；allow、block 模式都有效，同時在白名單上也不能用
 #    timeout: 60                # 每次工具呼叫最多等幾秒

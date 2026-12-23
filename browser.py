@@ -15,6 +15,8 @@ import re
 from collections.abc import Awaitable, Callable
 from urllib.parse import urlparse
 
+import tempfiles
+
 log = logging.getLogger(__name__)
 
 HostCheck = Callable[[str], Awaitable[bool]]   # url -> allowed?
@@ -60,7 +62,8 @@ class BrowserReader:
                 return self._browser
             from playwright.async_api import async_playwright
             if self._pw is None:
-                self._pw = await async_playwright().start()
+                with tempfiles.as_temp_dir():   # its browser profiles are cleared with our own temporary files
+                    self._pw = await async_playwright().start()
             kwargs = {"headless": True}
             if self.channel and self.channel != "chromium":
                 kwargs["channel"] = self.channel   # use the installed Chrome / Edge, no download needed

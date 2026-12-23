@@ -5,6 +5,10 @@ __pycache__/
 # 含 token / API key 的設定檔與資料
 config.yaml
 *.yaml.tmp
+# 自己取名的設定檔（main.py -c 名稱.yaml）也一樣；只有範例進 git
+/*.yaml
+/*.yml
+!/config_example.yaml
 *.db
 *.db-wal
 *.db-shm
@@ -14,3 +18,5 @@ fishtank.log*
 記憶匯出_*.md
 # MCP 本機伺服器的錯誤訊息
 mcp_logs/
+# MCP 伺服器的登入 token
+mcp_tokens.json*

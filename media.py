@@ -5,13 +5,15 @@ import asyncio
 import base64
 import io
 import logging
+import re
+import wave
 from pathlib import PurePosixPath
 
 import aiohttp
 import openai
 from PIL import Image
 
-from config import TranscriptionConfig
+from config import ProviderConfig, TranscriptionConfig
 
 log = logging.getLogger(__name__)
 
@@ -124,11 +126,11 @@ def numbered_sheet(raws: list[bytes], cell: int = 160) -> tuple[str, str]:
 
 
 def prepare_video(raw: bytes, count: int, max_side: int = 1024,
-                  gif: bool = False) -> tuple[str, list, tuple | None, str, str]:
-    """Blocking (run it off the event loop): (base64 of the whole video, frames, contact sheet, error or "",
-    note for the model or ""). `gif`: a GIF clip (Tenor / Giphy): the sheet is labelled in tenths of a second,
+                  gif: bool = False, whole: bool = True) -> tuple[str, list, tuple | None, str, str]:
+    """Blocking (run it off the event loop): (base64 of the whole video, or "" without `whole`; frames, contact
+    sheet, error or "", note for the model or ""). `gif`: a GIF clip (Tenor / Giphy): the sheet is labelled in tenths of a second,
     and a clip shorter than `count` seconds is sent slowed down, like prepare_animated does."""
-    b64 = base64.b64encode(raw).decode()
+    b64 = base64.b64encode(raw).decode() if whole else ""
     try:
         frames = video_frames(raw, count, max_side)
         sheet = contact_sheet(frames, clock=_seconds if gif else _clock) if len(frames) > 1 else None
@@ -317,29 +319,166 @@ async def download(url: str, session: aiohttp.ClientSession) -> bytes | None:
         return None
 
 
+SOUND_RATE = 16000   # what speech models work with; mono, 16 bit
+MAX_SOUND_SECONDS = 3600   # the rest of a longer recording is not listened to
+SILENT_RMS = 12      # quieter than this all the way through (of 32767): nothing to hear
+
+
+class SoundTooLong(Exception):
+    """The recording is longer than the owner allows; it was not listened to."""
+
+
+def sound_track(raw: bytes, max_seconds: float = 0) -> bytes:
+    """Blocking. The sound of an audio or video file as 16 kHz mono 16-bit samples; b"" when it has no sound track
+    or only silence. Raises SoundTooLong when it lasts longer than `max_seconds` (0 = no limit). Needs PyAV."""
+    import av  # type: ignore
+    most = max_seconds + 1 if max_seconds > 0 else 0   # a file "10 minutes long" is often a moment more
+    out = bytearray()
+    with av.open(io.BytesIO(raw)) as box:
+        if not box.streams.audio:
+            return b""
+        track = box.streams.audio[0]
+        length = float(track.duration * track.time_base) if track.duration and track.time_base else \
+            (box.duration or 0) / 1_000_000
+        if most and length > most:
+            raise SoundTooLong
+        shaper = av.AudioResampler(format="s16", layout="mono", rate=SOUND_RATE)
+
+        def take(frames) -> None:
+            for f in frames:
+                out.extend(bytes(f.planes[0])[: f.samples * 2])
+
+        for packet in box.demux(track):
+            if most and len(out) > most * SOUND_RATE * 2:   # the file didn't say, or said it wrong
+                raise SoundTooLong
+            if len(out) >= MAX_SOUND_SECONDS * SOUND_RATE * 2:
+                log.info("聲音超過 %d 分鐘，只聽前面的部分", MAX_SOUND_SECONDS // 60)
+                break
+            try:
+                for frame in packet.decode():
+                    take(shaper.resample(frame))
+            except av.error.InvalidDataError:   # a damaged bit in the middle: the rest still counts
+                continue
+        take(shaper.resample(None))
+    pcm = bytes(out)
+    return pcm if _loudness(pcm) >= SILENT_RMS else b""
+
+
+def _loudness(pcm: bytes) -> int:
+    import audioop   # part of Python up to 3.12, then the audioop-lts package
+    return max((audioop.rms(pcm[i:i + SOUND_RATE * 2], 2) for i in range(0, len(pcm), SOUND_RATE * 2)), default=0)
+
+
+def _wav(pcm: bytes) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SOUND_RATE)
+        w.writeframes(pcm)
+    return buf.getvalue()
+
+
+def sound_pieces(pcm: bytes, max_seconds: float) -> list[tuple[float, bytes]]:
+    """[(start in seconds, WAV file)], each at most `max_seconds` long (0 = all in one). Cuts are made at the
+    quietest moment in the last quarter of a piece, so words are rarely split."""
+    import audioop
+    step = SOUND_RATE * 2 // 5   # 0.2 s in bytes
+    size = max(int(max_seconds * 5), 5) * step if max_seconds > 0 else len(pcm)
+    out, at = [], 0
+    while at < len(pcm):
+        end = len(pcm)
+        if end - at > size:
+            tries = range(at + size * 3 // 4 // step * step, at + size, step)
+            end = min(tries, key=lambda i: audioop.rms(pcm[i:i + step], 2)) + step // 4 * 2
+        out.append((at / (SOUND_RATE * 2), _wav(pcm[at:end])))
+        at = end
+    return out
+
+
 class Transcriber:
-    def __init__(self, cfg: TranscriptionConfig):
+    """Sound to text, with the AI service chosen for it or faster-whisper on this computer. Whole recordings
+    only: a piece is sent, the finished text comes back."""
+
+    def __init__(self, cfg: TranscriptionConfig, provider: ProviderConfig | None = None):
         self.cfg = cfg
+        self.provider = provider
         self._local_model = None
         self._client: openai.AsyncOpenAI | None = None
 
     @property
     def enabled(self) -> bool:
-        return self.cfg.mode != "disabled"
+        return self.cfg.mode == "local" or (self.cfg.mode == "provider" and self.provider is not None)
 
-    async def transcribe(self, data: bytes, filename: str) -> str:
-        if self.cfg.mode == "openai":
-            if self._client is None:
-                self._client = openai.AsyncOpenAI(api_key=self.cfg.api_key or "none",
-                                                  base_url=self.cfg.base_url or None, timeout=120)
-            kwargs = {"model": self.cfg.model, "file": (filename, data)}
-            if self.cfg.language:
-                kwargs["language"] = self.cfg.language
-            resp = await self._client.audio.transcriptions.create(**kwargs)
-            return (getattr(resp, "text", None) or str(resp)).strip()
-        if self.cfg.mode == "local":
-            return await asyncio.to_thread(self._transcribe_local, data)
-        return ""
+    async def transcribe(self, data: bytes, max_seconds: float = 0) -> str:
+        """The words in an audio or video file; "" when there is no sound or nothing was recognised.
+        Raises SoundTooLong, without sending anything, when it lasts longer than `max_seconds` (0 = no limit).
+        Recordings sent in several pieces get the start time in front of each."""
+        if not self.enabled:
+            return ""
+        pcm = await asyncio.to_thread(sound_track, data, max_seconds)
+        if not pcm:
+            return ""
+        limit = self.provider.audio_max_seconds if self.cfg.mode == "provider" else 0
+        pieces = await asyncio.to_thread(sound_pieces, pcm, limit)
+        out: list[str] = []
+        for start, wav in pieces:
+            try:
+                if self.cfg.mode == "local":
+                    text = await asyncio.to_thread(self._transcribe_local, wav)
+                elif self.provider.audio_api == "chat":
+                    text = await self._listen(wav)
+                else:
+                    text = await self._transcribe_api(wav)
+            except Exception as e:  # noqa: BLE001
+                if isinstance(e, openai.APITimeoutError):
+                    e = TimeoutError(f"等了 {self.provider.timeout:.0f} 秒還沒聽完，先放棄（上限是「AI 服務」頁的「逾時」）")
+                if not out:
+                    raise e
+                log.warning("語音辨識到 %s 就中斷了，只用前面的部分：%s", _clock(start), e)
+                out.append(f"（{_clock(start)} 之後的聲音沒有辨識出來）")
+                break
+            if text:
+                out.append(f"（{_clock(start)}）{text}" if len(pieces) > 1 else text)
+        return "\n".join(out)
+
+    def _api(self) -> openai.AsyncOpenAI:
+        if self._client is None:
+            p = self.provider
+            self._client = openai.AsyncOpenAI(api_key=p.api_key or "none", base_url=p.base_url or None,
+                                              timeout=p.timeout, default_headers=dict(p.extra_headers) or None,
+                                              max_retries=0)   # sound that took too long once takes as long again
+        return self._client
+
+    async def _transcribe_api(self, wav: bytes) -> str:
+        kwargs: dict = {"model": self.provider.model or "whisper-1", "file": ("audio.wav", wav, "audio/wav")}
+        if self.cfg.language:
+            kwargs["language"] = self.cfg.language
+        if self.provider.extra_body:
+            kwargs["extra_body"] = dict(self.provider.extra_body)
+        resp = await self._api().audio.transcriptions.create(**kwargs)
+        text = getattr(resp, "text", None)
+        return (text if text is not None else resp if isinstance(resp, str) else "").strip()
+
+    async def _listen(self, wav: bytes) -> str:
+        """A chat model that takes sound (`input_audio`)."""
+        p = self.provider
+        ask = ("把這段錄音裡說的話逐字寫下來，說什麼語言就用什麼語言寫。沒有人說話時，用一句話描述聽到的聲音（音樂、環境聲…）。"
+               "只輸出結果，不要加任何說明。")
+        if self.cfg.language:
+            ask += f"錄音的語言是 {self.cfg.language}。"
+        kwargs: dict = {"model": p.model, p.max_tokens_param: max(p.max_tokens, 4096)}
+        if p.temperature is not None:
+            kwargs["temperature"] = p.temperature
+        if p.reasoning_effort:
+            kwargs["reasoning_effort"] = p.reasoning_effort
+        if p.extra_body:
+            kwargs["extra_body"] = dict(p.extra_body)
+        resp = await self._api().chat.completions.create(messages=[{"role": "user", "content": [
+            {"type": "input_audio", "input_audio": {"data": base64.b64encode(wav).decode(), "format": "wav"}},
+            {"type": "text", "text": ask}]}], **kwargs)
+        text = (resp.choices[0].message.content or "") if resp.choices else ""
+        return re.sub(r"<think>.*?(?:</think>|\Z)", "", text, flags=re.S | re.I).strip()
 
     def _transcribe_local(self, data: bytes) -> str:
         if self._local_model is None:

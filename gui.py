@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import sys
+import threading
+import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -12,19 +16,21 @@ import yaml
 from functools import partial
 
 from PySide6.QtCore import QEventLoop, QObject, Qt, QTime, QTimer, Signal
-from PySide6.QtGui import QAction, QCursor, QFont, QKeySequence, QTextCursor
+from PySide6.QtGui import QAction, QBrush, QCursor, QDrag, QFont, QIcon, QKeySequence, QTextCursor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QGroupBox, QHBoxLayout,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QGroupBox, QHBoxLayout,
     QFileDialog, QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
-    QScrollArea, QSizePolicy, QSpinBox, QTimeEdit, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+    QScrollArea, QSizePolicy, QSpinBox, QStyle, QTimeEdit, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from bot import next_scheduled_time, update_memories
 from log_setup import setup_logging
-from config import (AppConfig, BehaviorConfig, McpServerConfig, MemoryConfig, PersonaConfig, ProviderConfig, load_config,
-                    new_persona_id, save_config)
+from config import (AppConfig, BehaviorConfig, McpServerConfig, MemoryConfig, PersonaConfig, ProviderConfig,
+                    TranscriptionConfig, load_config, new_persona_id, save_config)
 from mcp_tools import probe as mcp_probe
+import mcp_oauth
 from llm import LLMClient, LLMPool, strip_think, text_part
+from media import Transcriber
 from runner import AsyncJob, BotRunner, FutureBridge
 from memory_export import ImportError_, export_memories, load_json
 from store import BACKENDS, LIMIT_UNIT_NAMES, Store, build_url, explain_db_error, normalize_url, parse_url, safe_url
@@ -61,7 +67,7 @@ def text_to_ids(text: str) -> list[int]:
     return out
 
 
-# Discord permission bits for the invite link (same as README's permission table)
+# Discord permission bits for the invite link (same as the permission table in docs/DISCORD.md)
 REQUIRED_PERMS = (1 << 10) | (1 << 11) | (1 << 16)   # View Channels, Send Messages, Read Message History
 OPTIONAL_PERMS = (   # (config key, name as the Discord portal shows it, bit)
     ("threads", "在討論串中傳送訊息", 1 << 38),
@@ -134,6 +140,261 @@ def hint(text: str) -> QLabel:
     return lbl
 
 
+def brief(text, limit: int = 1200, lines: int = 20) -> str:
+    """Text from outside, short enough that a message box still fits the screen with its button."""
+    out = "\n".join(str(text).splitlines()[:lines])[:limit]
+    return out if out == str(text).strip() else out.rstrip() + "\n…"
+
+
+class ListDialog(QDialog):
+    """A result with a long list, scrollable (a message box would grow taller than the screen)."""
+
+    def __init__(self, parent, title: str, summary: str, text: str):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(640, 480)
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel(summary))
+        box = QPlainTextEdit(text)
+        box.setReadOnly(True)
+        lay.addWidget(box, 1)
+        buttons = QDialogButtonBox()
+        buttons.addButton("確定", QDialogButtonBox.AcceptRole)
+        buttons.accepted.connect(self.accept)
+        lay.addWidget(buttons)
+
+
+def side_by_side(*items) -> QWidget:
+    """One form row with several fields: strings become labels, (widget, stretch) sets how much room it takes."""
+    box = QWidget()
+    box.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)   # spare height must not spread the rows apart
+    lay = QHBoxLayout(box)
+    lay.setContentsMargins(0, 0, 0, 0)
+    for item in items:
+        widget, stretch = item if isinstance(item, tuple) else (item, 0)
+        lay.addWidget(QLabel(widget) if isinstance(widget, str) else widget, stretch)
+    return box
+
+
+class GoogleDialog(QDialog):
+    """Choose Google services to add with one sign-in."""
+
+    def __init__(self, parent, client_id: str, client_secret: str):
+        super().__init__(parent)
+        self.setWindowTitle("一次登入所有Google服務")
+        self.setMinimumWidth(480)
+        form = QFormLayout(self)
+        form.addRow(hint("勾選的服務會各加一個 MCP 伺服器，共用一次登入。每個服務的 API 都要先在 Google Cloud 啟用。\n"
+                         "清單裡已經有的服務會改用這次的登入和存取方式。\n"
+                         f"建立 OAuth client 時，回呼網址填 {mcp_oauth.redirect_uri()}，"
+                         "並勾「Use this client for an AI-powered agent」。"))
+        self.client_id = QLineEdit(client_id)
+        form.addRow("Client ID", self.client_id)
+        self.client_secret = QLineEdit(client_secret)
+        self.client_secret.setEchoMode(QLineEdit.Password)
+        form.addRow("Client secret", self.client_secret)
+        self.access = access_combo()
+        self.access.setCurrentIndex(self.access.findData("read_only"))
+        form.addRow("存取方式", self.access)
+        self.services = {}
+        for name, host, _scopes in mcp_oauth.GOOGLE_SERVICES:
+            box = self.services[host] = QCheckBox(name)
+            box.setChecked(True)
+            form.addRow("", box)
+        buttons = QDialogButtonBox()
+        self.ok = buttons.addButton("登入", QDialogButtonBox.AcceptRole)
+        buttons.addButton("取消", QDialogButtonBox.RejectRole)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+        self.client_id.textChanged.connect(self._check)
+        for box in self.services.values():
+            box.toggled.connect(self._check)
+        self._check()
+
+    def _check(self, *_args) -> None:
+        self.ok.setEnabled(bool(self.client_id.text().strip() and self.chosen()))
+
+    def chosen(self) -> list[tuple[str, str]]:
+        """(name, url) of the ticked services."""
+        return [(name, mcp_oauth.google_url(host)) for name, host, _ in mcp_oauth.GOOGLE_SERVICES
+                if self.services[host].isChecked()]
+
+
+def service_presets(servers: list[McpServerConfig]) -> dict[str, McpServerConfig]:
+    """The well-known services that `servers` doesn't have yet, by URL: listed ready to sign in."""
+    urls, names = {mcp_oauth.service_url(m.url) for m in servers}, {m.name for m in servers}
+    out = {}
+    for name, url in mcp_oauth.SERVICES:
+        if mcp_oauth.service_url(url) not in urls:
+            unique, i = name, 2
+            while unique in names:
+                unique, i = f"{name}-{i}", i + 1
+            names.add(unique)
+            out[url] = McpServerConfig(name=unique, enabled=False, transport="http", url=url, oauth=True,
+                                       access="read_only")
+    return out
+
+
+def service_steps(url: str) -> str:
+    """What the owner must do before signing in to a well-known service (rich text), or ""."""
+    url = mcp_oauth.service_url(url)
+    back = f"回呼網址填 {mcp_oauth.redirect_uri()}"
+    if url == "https://mcp.notion.com/mcp":
+        return "不用準備，直接按「登入」。"
+    if url == "https://api.githubcopilot.com/mcp":
+        return ('先到 <a href="https://github.com/settings/developers">GitHub 的 OAuth Apps</a> 建立一個 app'
+                f"（{back}），把 Client ID 和 Client secret 填到下面，再按「登入」。")
+    if url in mcp_oauth.GOOGLE_SCOPES:
+        return ('先照 <a href="https://developers.google.com/workspace/guides/configure-mcp-servers">Google 的說明</a>'
+                f" 啟用這個服務的 API、建立 OAuth client（{back}），勾「Use this client for an AI-powered agent」，把 Client ID 和 Client secret 填到下面，再按「登入」。"
+                "同一個 OAuth client 可以給所有 Google 服務用。")
+    if url == "https://workiq.svc.cloud.microsoft/mcp":
+        return ("只能用公司或學校帳號，組織管理員要先啟用 Work IQ，而且按用量計費。"
+                '先在 <a href="https://entra.microsoft.com">Microsoft Entra</a> 註冊應用程式'
+                f"（平台選「行動裝置與傳統型應用程式」，{back}），把應用程式識別碼填到 Client ID，再按「登入」。")
+    return ""
+
+
+def access_combo() -> QComboBox:
+    box = QComboBox()
+    box.addItem("讀寫", "read_write")
+    box.addItem("只讀", "read_only")
+    return box
+
+
+def draggable(view: QListWidget, moved) -> None:
+    """Let the owner drag the rows of a list up and down. moved(parent, start, end, parent, to) hears about it."""
+    view.setDragDropMode(QAbstractItemView.InternalMove)
+    view.setDefaultDropAction(Qt.MoveAction)
+    view.setToolTip("上下拖動可以調整順序")
+    view.model().rowsMoved.connect(moved)
+
+
+def reorder(items: list, current: int, start: int, end: int, to: int) -> tuple[list, int]:
+    """Rows start..end were dropped in front of row `to`: (items in the new order, where `current` is now)."""
+    order = list(range(len(items)))
+    moved = order[start:end + 1]
+    order[start:end + 1] = []
+    at = to if to <= start else to - len(moved)
+    order[at:at] = moved
+    return [items[i] for i in order], order.index(current) if current in order else current
+
+
+class RowTable(QTableWidget):
+    """A table whose rows can be dragged up and down. Qt's own way moves cells, not rows, and loses the buttons in
+    them, so this only says what was dropped where; whoever listens to row_dropped puts the rows in order."""
+    row_dropped = Signal(int, int)   # the row that was dragged, the row it was dropped in front of
+
+    def __init__(self, rows: int, columns: int):
+        super().__init__(rows, columns)
+        self._dragged = -1
+        self.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.setDragDropMode(QAbstractItemView.InternalMove)
+        self.setDragDropOverwriteMode(False)
+        self.setToolTip("上下拖動可以調整順序")
+
+    def startDrag(self, _actions) -> None:
+        items = self.selectedItems()
+        if not items:
+            return
+        self._dragged = items[0].row()
+        drag = QDrag(self)
+        drag.setMimeData(self.mimeData(items))
+        drag.exec(Qt.MoveAction)
+        self._dragged = -1
+
+    def dropEvent(self, event) -> None:
+        if event.source() is not self or self._dragged < 0:
+            event.ignore()
+            return
+        pos = event.position().toPoint()
+        at = self.indexAt(pos)
+        to = self.rowCount() if not at.isValid() else at.row() + (pos.y() > self.visualRect(at).center().y())
+        event.acceptProposedAction()
+        # after the drag is over: the rows are rebuilt, with the one being dragged among them
+        QTimer.singleShot(0, partial(self.row_dropped.emit, self._dragged, to))
+
+
+class UserList(QWidget):
+    """A list of Discord users, one per row by name, with buttons to add and remove."""
+    changed = Signal()
+
+    def __init__(self, known_users, empty_text: str):
+        """known_users() -> {user id: name}, asked when the owner presses 新增."""
+        super().__init__()
+        self._known_users = known_users
+        self._names: dict[int, str] = {}
+        self._warned: set[int] = set()
+        self._ids: list[int] = []
+        self._empty_text = empty_text
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.list = QListWidget()
+        self.list.setFixedHeight(64)
+        self.list.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        row.addWidget(self.list, 1)
+        buttons = QVBoxLayout()
+        for label, fn in (("新增", self._add), ("移除", self._remove)):
+            b = QPushButton(label)
+            b.clicked.connect(fn)
+            buttons.addWidget(b)
+        buttons.addStretch(1)
+        row.addLayout(buttons)
+        self._draw()
+
+    def ids(self) -> list[int]:
+        return list(self._ids)
+
+    def set_ids(self, ids: list[int]) -> None:
+        self._ids = list(dict.fromkeys(ids))
+        self._draw()
+        self.changed.emit()
+
+    def set_names(self, names: dict[int, str]) -> None:
+        self._names = names
+        self._draw()
+
+    def warn(self, ids: set[int]) -> None:
+        """Mark these people with a yellow exclamation mark."""
+        self._warned = ids
+        self._draw()
+
+    def _draw(self) -> None:
+        self.list.clear()
+        for uid in self._ids:
+            name = self._names.get(uid)
+            item = QListWidgetItem(f"{name}（{uid}）" if name else str(uid))
+            item.setData(Qt.UserRole, uid)
+            if uid in self._warned:
+                item.setIcon(self.style().standardIcon(QStyle.SP_MessageBoxWarning))
+                item.setToolTip("同時在白名單和黑名單：以黑名單為準，不能使用。")
+            self.list.addItem(item)
+        if not self._ids:
+            item = QListWidgetItem(self._empty_text)
+            item.setFlags(Qt.NoItemFlags)
+            self.list.addItem(item)
+
+    def _add(self) -> None:
+        known = {f"{name}（{uid}）": uid for uid, name in self._known_users().items() if uid not in self._ids}
+        text, ok = QInputDialog.getItem(self, "新增使用者", "選角色見過的使用者，或直接輸入 Discord 使用者 ID：",
+                                        ["", *known], 0, True)
+        text = text.strip()
+        if not ok or not text:
+            return
+        uid = known.get(text) or (int(text) if text.isascii() and text.isdigit() else None)
+        if uid is None:
+            QMessageBox.warning(self, "找不到這位使用者", "請從清單選，或輸入 Discord 使用者 ID（純數字）。")
+            return
+        self.set_ids([*self._ids, uid])
+
+    def _remove(self) -> None:
+        gone = {i.data(Qt.UserRole) for i in self.list.selectedItems()}
+        if gone:
+            self.set_ids([u for u in self._ids if u not in gone])
+
+
 # ------------------------------------------------------------ main window ----
 class MainWindow(QMainWindow):
     def __init__(self, config_path: Path, first_run: bool = False):
@@ -143,12 +404,16 @@ class MainWindow(QMainWindow):
         self.cfg = load_config(config_path)
         self.runner = BotRunner()
         self.runner.status_changed.connect(self._on_status)
+        self.runner.mcp_problems.connect(self._on_mcp_problems)
+        self._mcp_down: dict[str, str] = {}   # MCP server name -> why running characters can't use it now
 
         self._providers: list[ProviderConfig] = []
         self._prov_idx = -1
         self._personas: list[PersonaConfig] = []
         self._pers_idx = -1
         self._mcps: list[McpServerConfig] = []
+        self._close_deadline: float | None = None   # set while the window waits for the characters to stop
+        self._mcp_presets: dict[str, McpServerConfig] = {}   # services listed though not set up (see service_presets)
         self._mcp_idx = -1
         self._loading = False
         self._status: dict[str, str] = {}   # persona id -> last status
@@ -167,6 +432,7 @@ class MainWindow(QMainWindow):
                             (self._build_memory_tab(), "記憶資料庫"),
                             (self._build_user_memory_tab(), "使用者限制 / 記憶")):
             self.tabs.addTab(scrolled(page), title)
+        self.tabs.currentChanged.connect(self._on_tab_shown)
         self.tabs.currentChanged.connect(self._on_tab_changed)
 
         save_btn = QPushButton("💾 儲存設定")
@@ -211,7 +477,8 @@ class MainWindow(QMainWindow):
         top.addWidget(stop_all)
         lay.addLayout(top)
 
-        self.run_table = QTableWidget(0, 4)
+        self.run_table = RowTable(0, 4)
+        self.run_table.row_dropped.connect(self._on_run_row_dropped)
         self.run_table.setHorizontalHeaderLabels(["角色", "啟用", "狀態", ""])
         hh = self.run_table.horizontalHeader()
         # 角色 / 啟用 / button: drag the header edges to resize; 狀態 takes the rest of the width
@@ -222,9 +489,15 @@ class MainWindow(QMainWindow):
         hh.setMinimumSectionSize(40)
         self.run_table.verticalHeader().setVisible(False)
         self.run_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.run_table.setSelectionMode(QAbstractItemView.NoSelection)
         self.run_table.setMaximumHeight(240)
         lay.addWidget(self.run_table)
+        self.mcp_warning = QLabel()
+        self.mcp_warning.setTextFormat(Qt.PlainText)   # the reasons come from outside
+        self.mcp_warning.setWordWrap(True)
+        self.mcp_warning.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.mcp_warning.setStyleSheet("color: #b36b00; font-weight: bold;")
+        self.mcp_warning.hide()
+        lay.addWidget(self.mcp_warning)
         lay.addWidget(hint("啟動前會先儲存設定。執行中按「儲存設定」會即時套用；改了某個角色的 token 要重新啟動該角色，"
                            "改了資料庫 URL 要全部停止再啟動。所有角色共用對使用者的記憶，沒被點名的角色也會旁聽。"))
         row = QHBoxLayout()
@@ -254,18 +527,68 @@ class MainWindow(QMainWindow):
             else:
                 text = self._status_text(status)
             for col, val in enumerate((p.name, "✔" if p.enabled else "", text)):
-                self.run_table.setItem(i, col, QTableWidgetItem(val))
+                item = QTableWidgetItem(val)
+                item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsDragEnabled)   # drop between rows only
+                self.run_table.setItem(i, col, item)
             active = status in ("starting", "running")
             btn = QPushButton("停止" if active else "啟動")
             btn.clicked.connect(partial(self._toggle_bot, p.id, active))
             self.run_table.setCellWidget(i, 3, btn)
 
+    def _on_run_row_dropped(self, row: int, to: int) -> None:
+        """A character was dragged: the new order is saved right away, without the unsaved edits of other pages."""
+        if not 0 <= row < len(self.cfg.personas) or to in (row, row + 1):
+            return
+        personas, at = reorder(self.cfg.personas, row, row, row, to)
+        cfg = self.cfg.model_copy(update={"personas": personas})
+        try:
+            save_config(cfg, self.config_path)
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.critical(self, "儲存失敗", str(e))
+            return
+        self.cfg = cfg
+        self._refresh_run_table()
+        self.run_table.selectRow(at)
+        # the 角色 page follows; characters added there and not saved yet keep their place
+        self._commit_persona()
+        shown = self._personas[self._pers_idx].id if 0 <= self._pers_idx < len(self._personas) else ""
+        here = {p.id: p for p in self._personas}
+        saved = {p.id for p in personas}
+        order = iter([here[p.id] for p in personas if p.id in here])
+        self._personas = [next(order) if p.id in saved else p for p in self._personas]
+        self._loading = True
+        self.a_list.clear()
+        self.a_list.addItems([p.name for p in self._personas])
+        self._pers_idx = next((i for i, p in enumerate(self._personas) if p.id == shown), -1)
+        self.a_list.setCurrentRow(self._pers_idx)
+        self._loading = False
+
     def _on_status(self, persona_id: str, status: str) -> None:
         self._status[persona_id] = status
         self._refresh_run_table()
+        if self._mcp_down:
+            self._show_mcp_problems()   # says which characters use them
         if status.startswith("error"):
             p = self.cfg.persona_by_id(persona_id)
             self.statusBar().showMessage(f"{p.name if p else persona_id}：{status.removeprefix('error: ')}", 10000)
+
+    def _on_mcp_problems(self, problems: dict[str, str]) -> None:
+        new = [name for name in problems if name not in self._mcp_down]
+        self._mcp_down = problems
+        self._show_mcp_problems()
+        if new:
+            self.statusBar().showMessage(f"目前無法使用的 MCP：{'、'.join(new)}（原因見「執行」頁）", 10000)
+
+    def _show_mcp_problems(self) -> None:
+        lines = []
+        for name, why in self._mcp_down.items():
+            users = [p.name for p in self.cfg.personas
+                     if name in p.mcp_servers and self._status.get(p.id) in ("starting", "running")]
+            why = why if len(why) <= 160 else why[:160] + "…"
+            lines.append(f"・{name}：{why}" + (f"（{'、'.join(users)} 在用）" if users else ""))
+        self.mcp_warning.setText("⚠ 目前無法使用的 MCP（角色照常回覆，只是用不到這些工具；程式會自動重試）\n" + "\n".join(lines))
+        self.mcp_warning.setVisible(bool(lines))
+        self._label_mcps()
 
     def append_log(self, line: str) -> None:
         self.log_view.appendPlainText(line)
@@ -329,6 +652,7 @@ class MainWindow(QMainWindow):
         left = QVBoxLayout()
         self.m_list = QListWidget()
         self.m_list.currentRowChanged.connect(self._on_mcp_row)
+        draggable(self.m_list, self._on_mcp_moved)
         left.addWidget(self.m_list, 1)
         row = QHBoxLayout()
         for label, fn in (("新增", self._add_mcp), ("複製", self._dup_mcp), ("刪除", self._del_mcp)):
@@ -336,31 +660,43 @@ class MainWindow(QMainWindow):
             b.clicked.connect(fn)
             row.addWidget(b)
         left.addLayout(row)
+        google = QPushButton("一次登入所有Google服務")
+        google.clicked.connect(self._add_google)
+        left.addWidget(google)
         outer.addLayout(left, 1)
 
         right = QWidget()
         form = QFormLayout(right)
         self.mc_name = QLineEdit()
         self.mc_name.textEdited.connect(self._on_mcp_name_edited)
-        form.addRow("名稱", self.mc_name)
         self.mc_enabled = QCheckBox("啟用")
-        form.addRow("", self.mc_enabled)
+        form.addRow("名稱", side_by_side((self.mc_name, 1), self.mc_enabled))
         self.mc_type = QComboBox()
         self.mc_type.addItem("本機程式（stdio）", "stdio")
         self.mc_type.addItem("網址（Streamable HTTP）", "http")
         self.mc_type.addItem("網址（舊版 SSE）", "sse")
         self.mc_type.currentIndexChanged.connect(self._mcp_type_changed)
-        form.addRow("連線方式", self.mc_type)
+        self.mc_access = access_combo()
+        self.mc_access.setToolTip("只讀：只給角色「伺服器標明不會改資料」的工具；登入 Google、Microsoft 365 時也只要求讀取權限。\n"
+                                  "伺服器沒有標明的工具，只讀時不開放（Notion 用官方文件列的讀取工具）。")
+        self.mc_access.currentIndexChanged.connect(self._mcp_type_changed)
+        form.addRow("連線方式", side_by_side((self.mc_type, 2), "存取方式", (self.mc_access, 1)))
+        self.mc_steps = QLabel()
+        self.mc_steps.setWordWrap(True)
+        self.mc_steps.setOpenExternalLinks(True)
+        self.mc_steps.setTextInteractionFlags(Qt.TextBrowserInteraction)   # the address can be copied
+        form.addRow("登入前", self.mc_steps)
+        self.mc_rows = form
         self.mc_cmd = QLineEdit()
         self.mc_cmd.setPlaceholderText("例如 npx、uvx、python 或程式的完整路徑")
         form.addRow("啟動指令", self.mc_cmd)
         self.mc_args = mono(QPlainTextEdit())
         self.mc_args.setPlaceholderText("一行一個參數，例如：\n-y\n@modelcontextprotocol/server-everything")
-        self.mc_args.setMaximumHeight(80)
+        self.mc_args.setFixedHeight(64)
         form.addRow("參數", self.mc_args)
         self.mc_env = mono(QPlainTextEdit())
         self.mc_env.setPlaceholderText("YAML，例如：\nAPI_KEY: xxxx")
-        self.mc_env.setMaximumHeight(70)
+        self.mc_env.setFixedHeight(46)
         form.addRow("環境變數", self.mc_env)
         self.mc_cwd = QLineEdit()
         self.mc_cwd.setPlaceholderText("留空 = 程式所在的資料夾")
@@ -370,33 +706,245 @@ class MainWindow(QMainWindow):
         form.addRow("網址", self.mc_url)
         self.mc_headers = mono(QPlainTextEdit())
         self.mc_headers.setPlaceholderText("YAML，例如：\nAuthorization: Bearer xxxx")
-        self.mc_headers.setMaximumHeight(70)
+        self.mc_headers.setFixedHeight(46)
         form.addRow("額外 headers", self.mc_headers)
+        self.mc_oauth = QCheckBox("需要登入（OAuth），例如 Notion、GitHub、Gmail")
+        self.mc_oauth.toggled.connect(self._mcp_type_changed)
+        form.addRow("", self.mc_oauth)
+        self.mc_client_id = QLineEdit()
+        self.mc_client_id.setPlaceholderText("留空 = 自動註冊")
+        self.mc_client_id.setToolTip("留空會自動註冊（Notion 可以）；GitHub、Google、Microsoft 365 要填自己建立的 OAuth app。")
+        self.mc_client_secret = QLineEdit()
+        self.mc_client_secret.setEchoMode(QLineEdit.Password)
+        self.mc_client = side_by_side((self.mc_client_id, 1), "Client secret", (self.mc_client_secret, 1))
+        form.addRow("Client ID", self.mc_client)
+        self.mc_scope = QLineEdit()
+        self.mc_scope.setPlaceholderText("留空 = 依「存取方式」決定；不認得的服務會要求伺服器列出的全部權限")
+        form.addRow("要求的權限（scope）", self.mc_scope)
+        self.mc_port = QSpinBox()
+        self.mc_port.setRange(1024, 65535)
+        self.mc_port.setToolTip("登入時瀏覽器用這個埠回到程式，所有服務共用。通常不用改；被別的程式佔用、登入失敗時才換。")
+        self.mc_port.valueChanged.connect(self._on_callback_port)
+        self.mc_port_warning = QLabel()
+        self.mc_port_warning.setWordWrap(True)
+        self.mc_port_warning.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.mc_port_warning.setStyleSheet("color: #b36b00; font-weight: bold;")
+        self.mc_port_row = side_by_side(self.mc_port, (self.mc_port_warning, 1))
+        form.addRow("回呼埠", self.mc_port_row)
+        self.mc_login = QPushButton("登入")
+        self.mc_login.clicked.connect(self._login_mcp)
+        self.mc_logout = QPushButton("登出")
+        self.mc_logout.setToolTip("刪掉這台電腦上存的登入。要讓服務那邊也失效，請到該服務的網站撤銷授權。")
+        self.mc_logout.clicked.connect(self._logout_mcp)
+        self.mc_login_state = QLabel()
+        self.mc_login_row = side_by_side(self.mc_login, self.mc_logout, (self.mc_login_state, 1))
+        form.addRow("", self.mc_login_row)
+        self._login_cancel: threading.Event | None = None   # set while a sign-in waits for the browser
         self.mc_tools = QLineEdit()
         self.mc_tools.setPlaceholderText("留空 = 全部開放；只想開放部分工具就填工具名稱，用逗號分隔")
         form.addRow("只開放這些工具", self.mc_tools)
+        self.mc_users = QComboBox()
+        self.mc_users.addItem("所有人", "all")
+        self.mc_users.addItem("只有白名單上的人", "allow")
+        self.mc_users.addItem("所有人，黑名單除外", "block")
+        self.mc_users.setToolTip("看是誰的訊息叫角色回覆。黑名單上的人一律不能用，就算也在白名單上。\n"
+                                 "選「所有人，黑名單除外」時，其他 bot（包括別的角色）的訊息也不能用，\n"
+                                 "免得黑名單的人請別的角色代問。")
+        self.mc_users.currentIndexChanged.connect(self._mcp_type_changed)
+        form.addRow("誰可以用", self.mc_users)
+        self.mc_allowed = UserList(self._load_user_names, "（沒有人，所以誰都不能用）")
+        form.addRow("白名單", self.mc_allowed)
+        self.mc_blocked = UserList(self._load_user_names, "（沒有人）")
+        form.addRow("黑名單", self.mc_blocked)
+        self.mc_twice = QLabel("⚠ 有驚嘆號的人同時在兩份名單上：以黑名單為準，不能使用。")
+        self.mc_twice.setWordWrap(True)
+        self.mc_twice.setStyleSheet("color: #b36b00; font-weight: bold;")
+        form.addRow("", self.mc_twice)
+        self._user_names: dict[int, str] | None = None   # Discord id -> name, read when first needed
+        for users in (self.mc_allowed, self.mc_blocked):
+            users.changed.connect(self._mark_listed_twice)
         self.mc_timeout = dspin(5, 600, 5, 0, " 秒")
-        form.addRow("每次工具呼叫最長", self.mc_timeout)
-        test = QPushButton("測試連線（列出工具）")
-        test.clicked.connect(self._test_mcp)
-        form.addRow("", test)
-        form.addRow(hint("MCP 伺服器提供額外的工具（查資料、操作其他服務…）給角色用。在這裡加伺服器，"
-                         "再到「角色」頁勾選每個角色可以用哪些。\n"
-                         "角色被叫到、而且對話模型支援工具呼叫時才會用（自己插話時不用）；工具次數上限和網路搜尋共用"
-                         "「網路搜尋」頁的設定。伺服器在第一次用到時才啟動，之後保持連線。\n"
-                         "Discord 上的任何人都能叫角色用這些工具，有寫入、刪除、付費功能的伺服器請用「只開放這些工具」限制。\n"
-                         "本機程式的錯誤訊息記在程式資料夾的 mcp_logs。"))
-        outer.addWidget(right, 3)
+        self.mc_test = QPushButton("測試連線（列出工具）")
+        self.mc_test.clicked.connect(self._test_mcp)
+        form.addRow("每次工具呼叫最長", side_by_side(self.mc_timeout, (self.mc_test, 1)))
+        form.addRow(hint("設定好後，到「角色」頁勾選誰可以用。有角色啟動就會在背景連線，並保持連線。\n"
+                         "登入的是你的帳號：預設任何人都能叫角色用它，回答整個頻道都看得到。"
+                         "私人帳號或會改資料的伺服器，請設「誰可以用」和「只讀」。"))
+        outer.addWidget(right, 3, Qt.AlignTop)
         self.mc_form = right
         self._mcp_type_changed()
         return w
 
+    def _untouched(self, m: McpServerConfig) -> bool:
+        """A listed service the owner hasn't set up: not saved, and not offered to characters."""
+        return m.model_copy(update={"oauth_id": ""}) == self._mcp_presets.get(m.url)
+
+    def _label_mcps(self) -> None:
+        for i, m in enumerate(self._mcps[:self.m_list.count()]):
+            item = self.m_list.item(i)
+            why = self._mcp_down.get(m.name, "") if m.enabled else ""
+            item.setText(m.name + ("（目前無法使用）" if why else
+                                   "（已登入）" if m.oauth and m.transport != "stdio" and mcp_oauth.signed_in(m) else ""))
+            item.setIcon(self.style().standardIcon(QStyle.SP_MessageBoxWarning) if why else QIcon())
+            item.setToolTip(html.escape(why))
+            item.setForeground(self.palette().text() if m.enabled else QBrush(Qt.gray))
+            # listed services that aren't set up aren't saved, so they have no order: they stay at the end
+            item.setFlags(item.flags() & ~Qt.ItemIsDragEnabled if self._untouched(m) else
+                          item.flags() | Qt.ItemIsDragEnabled)
+
     def _mcp_type_changed(self, *_args) -> None:
         stdio = self.mc_type.currentData() == "stdio"
-        for widget in (self.mc_cmd, self.mc_args, self.mc_env, self.mc_cwd):
-            widget.setEnabled(stdio)
-        for widget in (self.mc_url, self.mc_headers):
-            widget.setEnabled(not stdio)
+        oauth = not stdio and self.mc_oauth.isChecked()
+        users = self.mc_users.currentData()
+        for shown, widgets in (   # only what applies to this server
+                (stdio, (self.mc_cmd, self.mc_args, self.mc_env, self.mc_cwd)),
+                (not stdio, (self.mc_url, self.mc_headers, self.mc_oauth)),
+                (oauth, (self.mc_client, self.mc_scope, self.mc_port_row, self.mc_login_row)),
+                (users == "allow", (self.mc_allowed,)), (users != "all", (self.mc_blocked,))):
+            for widget in widgets:
+                self.mc_rows.setRowVisible(widget, shown)
+        self._mark_listed_twice()
+        self._show_login_state()
+
+    def _mark_listed_twice(self) -> None:
+        twice = set(self.mc_allowed.ids()) & set(self.mc_blocked.ids())
+        self.mc_allowed.warn(twice)
+        self.mc_blocked.warn(twice)
+        self.mc_rows.setRowVisible(self.mc_twice, bool(twice) and self.mc_users.currentData() != "all")
+
+    def _load_user_names(self) -> dict[int, str]:
+        """Names of everyone the characters have seen, for the two lists."""
+        users = self._db(lambda st: st.all_users(), "讀不到使用者名稱")
+        self._user_names = {} if users is DB_FAILED else {u["user_id"]: u["name"] for u in users}
+        for box in (self.mc_allowed, self.mc_blocked):
+            box.set_names(self._user_names)
+        return self._user_names
+
+    def _on_tab_shown(self, index: int) -> None:
+        if self.tabs.tabText(index) == "MCP" and self._user_names is None \
+                and any(m.allowed_users or m.blocked_users for m in self._mcps):
+            self._load_user_names()
+
+    def _show_port_warning(self) -> None:
+        changed = self.mc_port.value() != self.cfg.mcp_callback_port
+        self.mc_port_warning.setText(self._port_warning() if changed else
+                                     "⚠ 改了回呼埠，MCP 服務需要重新登入。")
+
+    def _port_warning(self) -> str:
+        return ("⚠ 改了回呼埠，MCP 服務需要重新登入。自己建立 OAuth app 的服務（GitHub、Google、Microsoft 365…），"
+                f"要先把登記的回呼網址改成 {mcp_oauth.redirect_uri()}")
+
+    def _on_callback_port(self, port: int) -> None:
+        mcp_oauth.callback_port = port
+        self._show_port_warning()
+        self._show_login_state()   # the steps name the address
+
+    def _show_login_state(self) -> None:
+        oauth = self.mc_type.currentData() != "stdio" and self.mc_oauth.isChecked()
+        waiting = self._login_cancel is not None
+        m = self._mcps[self._mcp_idx] if 0 <= self._mcp_idx < len(self._mcps) else None
+        if m:   # as edited in the form
+            m = m.model_copy(update={"access": self.mc_access.currentData(), "oauth_scope": self.mc_scope.text()})
+        signed_in = bool(oauth and m and mcp_oauth.signed_in(m))
+        self.mc_login.setText("取消登入" if waiting else "重新登入" if signed_in else "登入")
+        self.mc_login.setEnabled(oauth or waiting)
+        self.mc_logout.setEnabled(signed_in and not waiting)
+        self.mc_port.setEnabled(oauth and not waiting)
+        steps = service_steps(m.url) if m and not signed_in else ""
+        self.mc_steps.setText(steps)
+        self.mc_rows.setRowVisible(self.mc_steps, bool(steps) and oauth)
+        self._label_mcps()
+        self.mc_login_state.setText("等你在瀏覽器登入…" if waiting else "" if not oauth
+                                    else "還沒登入" if not signed_in
+                                    else "已登入，但權限設定改過：按「重新登入」才會換成新的權限" if mcp_oauth.outdated(m)
+                                    else "已登入")
+
+    def _login_mcp(self) -> None:
+        if self._login_cancel is not None:
+            self._login_cancel.set()
+            return
+        try:
+            self._commit_mcp()
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "格式錯誤", str(e))
+            return
+        if not (0 <= self._mcp_idx < len(self._mcps)):
+            return
+        m = self._mcps[self._mcp_idx]
+        same = [x for x in self._mcps if x is not m and m.oauth_id and x.oauth_id == m.oauth_id]
+        group = [x for x in same if mcp_oauth.can_share(m, x)]
+        if not m.oauth_id or len(group) < len(same):   # e.g. its URL was changed: no longer part of the shared one
+            m = self._mcps[self._mcp_idx] = m.model_copy(update={"oauth_id": uuid.uuid4().hex})
+            group = []
+        cancel = self._login_cancel = threading.Event()
+        self._show_login_state()
+
+        def done(missing, error):
+            self._login_cancel = None
+            if not error:   # the listed services start out disabled
+                self._mcps = [x.model_copy(update={"enabled": True}) if x.oauth_id == m.oauth_id else x
+                              for x in self._mcps]
+                if 0 <= self._mcp_idx < len(self._mcps) and self._mcps[self._mcp_idx].oauth_id == m.oauth_id:
+                    self.mc_enabled.setChecked(True)
+                self._commit_persona()
+                self._refresh_persona_mcp()
+            self._show_login_state()
+            if error:
+                if not cancel.is_set():
+                    text = str(error) if isinstance(error, mcp_oauth.LoginFailed) else f"{type(error).__name__}: {error}"
+                    QMessageBox.critical(self, "登入失敗", brief(text))
+                return
+            self.runner.retry_mcp({x.name for x in (m, *group)})
+            QMessageBox.information(self, "登入成功", f"「{'、'.join(x.name for x in (m, *group))}」已登入。"
+                                    "記得儲存設定，再到「角色」頁勾選，角色才會用到。\n\n"
+                                    + (f"這些服務沒有拿到全部的權限，可能不能用：{'、'.join(missing)}\n\n" if missing else "")
+                                    + "角色會用你登入的帳號操作。請用「誰可以用」和「只開放這些工具」限制。")
+
+        AsyncJob(lambda: mcp_oauth.login(m, cancel, group), done)
+
+    def _add_google(self) -> None:
+        if self._login_cancel is not None:
+            QMessageBox.information(self, "正在登入", "先完成或取消目前的登入。")
+            return
+        try:
+            self._commit_mcp()
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "格式錯誤", str(e))
+            return
+        known = next((m for m in self._mcps if m.oauth_client_id and m.url.strip().rstrip("/") in mcp_oauth.GOOGLE_SCOPES),
+                     McpServerConfig())
+        dialog = GoogleDialog(self, known.oauth_client_id, known.oauth_client_secret)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        shared = {"transport": "http", "oauth": True, "oauth_client_id": dialog.client_id.text().strip(),
+                  "oauth_client_secret": dialog.client_secret.text().strip(), "oauth_scope": "",
+                  "oauth_id": uuid.uuid4().hex, "access": dialog.access.currentData()}
+        row, before = None, {m.oauth_id for m in self._mcps}
+        for name, url in dialog.chosen():
+            at = next((i for i, m in enumerate(self._mcps) if m.url.strip().rstrip("/") == url), None)
+            if at is None:
+                self._add_mcp(McpServerConfig(name=name, url=url, **shared))
+                at = self._mcp_idx
+            else:
+                self._mcps[at] = self._mcps[at].model_copy(update={"url": url, **shared})
+                if at == self._mcp_idx:
+                    self._mcp_to_form(self._mcps[at])
+            row = at if row is None else row
+        for oauth_id in before - {m.oauth_id for m in self._mcps}:
+            mcp_oauth.forget(oauth_id)   # replaced by the shared one
+        self.m_list.setCurrentRow(row)
+        self._login_mcp()
+
+    def _logout_mcp(self) -> None:
+        if not (0 <= self._mcp_idx < len(self._mcps)):
+            return
+        m = self._mcps[self._mcp_idx]
+        others = [x.name for x in self._mcps if x is not m and x.oauth_id == m.oauth_id]
+        if others and QMessageBox.question(self, "登出", "這些服務共用同一次登入，會一起登出："
+                                           f"{'、'.join([m.name, *others])}。要登出嗎？") != QMessageBox.Yes:
+            return
+        mcp_oauth.forget(m.oauth_id)
+        self._show_login_state()
 
     def _mcp_from_form(self) -> McpServerConfig:
         def parse_yaml(edit: QPlainTextEdit, what: str) -> dict:
@@ -418,7 +966,16 @@ class MainWindow(QMainWindow):
             cwd=self.mc_cwd.text().strip(),
             url=self.mc_url.text().strip(),
             headers=parse_yaml(self.mc_headers, "額外 headers"),
+            oauth=self.mc_oauth.isChecked(),
+            oauth_client_id=self.mc_client_id.text().strip(),
+            oauth_client_secret=self.mc_client_secret.text().strip(),
+            oauth_scope=self.mc_scope.text().strip(),
+            oauth_id=self._mcps[self._mcp_idx].oauth_id if 0 <= self._mcp_idx < len(self._mcps) else "",
+            access=self.mc_access.currentData(),
             allowed_tools=[t.strip() for t in self.mc_tools.text().replace("，", ",").split(",") if t.strip()],
+            user_mode=self.mc_users.currentData(),
+            allowed_users=self.mc_allowed.ids(),
+            blocked_users=self.mc_blocked.ids(),
             timeout=self.mc_timeout.value(),
         )
 
@@ -434,7 +991,15 @@ class MainWindow(QMainWindow):
         self.mc_cwd.setText(m.cwd)
         self.mc_url.setText(m.url)
         self.mc_headers.setPlainText(yaml.safe_dump(m.headers, allow_unicode=True) if m.headers else "")
+        self.mc_oauth.setChecked(m.oauth)
+        self.mc_client_id.setText(m.oauth_client_id)
+        self.mc_client_secret.setText(m.oauth_client_secret)
+        self.mc_scope.setText(m.oauth_scope)
+        self.mc_access.setCurrentIndex(max(0, self.mc_access.findData(m.access)))
         self.mc_tools.setText(", ".join(m.allowed_tools))
+        self.mc_users.setCurrentIndex(max(0, self.mc_users.findData(m.user_mode)))
+        self.mc_allowed.set_ids(m.allowed_users)
+        self.mc_blocked.set_ids(m.blocked_users)
         self.mc_timeout.setValue(m.timeout)
         self._mcp_type_changed()
 
@@ -452,10 +1017,30 @@ class MainWindow(QMainWindow):
         self._mcp_idx = row
         self._mcp_to_form(self._mcps[row] if 0 <= row < len(self._mcps) else None)
 
+    def _on_mcp_moved(self, _parent, start: int, end: int, _dest, to: int) -> None:
+        self._mcps, self._mcp_idx = reorder(self._mcps, self._mcp_idx, start, end, to)
+        QTimer.singleShot(0, self._settle_mcps)   # the list is still busy with the drop
+
+    def _settle_mcps(self) -> None:
+        """Servers first, then the listed services that aren't set up: the order they have after a restart."""
+        try:
+            self._commit_mcp()   # the one in the form may have been set up just now
+        except Exception:  # noqa: BLE001 - half-written YAML: said when the owner leaves the form
+            pass
+        order = sorted(range(len(self._mcps)), key=lambda i: self._untouched(self._mcps[i]))
+        self._loading = True
+        self._mcps = [self._mcps[i] for i in order]
+        if self._mcp_idx in order:
+            self._mcp_idx = order.index(self._mcp_idx)
+        for i, m in enumerate(self._mcps):
+            self.m_list.item(i).setText(m.name)
+        self.m_list.setCurrentRow(self._mcp_idx)
+        self._loading = False
+        self._label_mcps()
+        self._commit_persona()
+        self._refresh_persona_mcp()
+
     def _on_mcp_name_edited(self, text: str) -> None:
-        item = self.m_list.currentItem()
-        if item:
-            item.setText(text)
         if 0 <= self._mcp_idx < len(self._mcps):
             old, new = self._mcps[self._mcp_idx].name, text.strip()
             self._mcps[self._mcp_idx] = self._mcps[self._mcp_idx].model_copy(update={"name": new})
@@ -463,6 +1048,7 @@ class MainWindow(QMainWindow):
             self._personas = [p.model_copy(update={"mcp_servers": [new if n == old else n for n in p.mcp_servers]})
                               for p in self._personas]
             self._refresh_persona_mcp()
+            self._label_mcps()
 
     def _add_mcp(self, m: McpServerConfig | None = None) -> None:
         self._commit_mcp()
@@ -472,26 +1058,44 @@ class MainWindow(QMainWindow):
         while m.name in names:
             m = m.model_copy(update={"name": f"{base}-{i}"})
             i += 1
-        self._mcps.append(m)
-        self.m_list.addItem(m.name)
-        self.m_list.setCurrentRow(len(self._mcps) - 1)
+        # behind the other servers, before the listed services that aren't set up
+        at = max((i + 1 for i, x in enumerate(self._mcps) if not self._untouched(x)), default=0)
+        self._loading = True
+        self._mcps.insert(at, m)
+        self.m_list.insertItem(at, m.name)
+        self._loading = False
+        self._mcp_idx = -1   # what the form showed is committed above
+        self.m_list.setCurrentRow(at)
+        self._on_mcp_row(at)
+        self._commit_persona()
         self._refresh_persona_mcp()
 
     def _dup_mcp(self) -> None:
         if 0 <= self._mcp_idx < len(self._mcps):
             self._commit_mcp()
-            self._add_mcp(self._mcps[self._mcp_idx].model_copy(deep=True))
+            # the copy signs in by itself (it may be meant for another account)
+            self._add_mcp(self._mcps[self._mcp_idx].model_copy(deep=True, update={"oauth_id": ""}))
 
     def _del_mcp(self) -> None:
         row = self._mcp_idx
         if not (0 <= row < len(self._mcps)):
             return
         name = self._mcps[row].name
+        if self._untouched(self._mcp_from_form()):
+            QMessageBox.information(self, "內建的服務", f"「{name}」是列出來方便登入的，還沒設定，不用刪除。沒登入就不會存進設定，角色也用不到。")
+            return
         if QMessageBox.question(self, "刪除", f"刪除 MCP 伺服器「{name}」？\n用它的角色會自動取消勾選。") != QMessageBox.Yes:
             return
+        if not any(m.oauth_id == self._mcps[row].oauth_id for i, m in enumerate(self._mcps) if i != row):
+            mcp_oauth.forget(self._mcps[row].oauth_id)
         self._loading = True
         del self._mcps[row]
         self.m_list.takeItem(row)
+        for url, preset in service_presets(self._mcps).items():   # a deleted service is listed again, not set up
+            if not any(m.url == url for m in self._mcps):
+                self._mcp_presets[url] = preset
+                self._mcps.insert(row, preset.model_copy(deep=True))
+                self.m_list.insertItem(row, preset.name)
         self._loading = False
         self._mcp_idx = -1
         self.m_list.setCurrentRow(min(row, len(self._mcps) - 1))
@@ -509,18 +1113,22 @@ class MainWindow(QMainWindow):
             return
 
         def done(result, error):
+            self.mc_test.setEnabled(True)
+            self.mc_test.setText("測試連線（列出工具）")
             if error:
-                QMessageBox.critical(self, "連線失敗", f"{type(error).__name__}: {error}")
+                QMessageBox.critical(self, "連線失敗", brief(f"{type(error).__name__}: {error}"))
                 return
             tools, err = result
             if err:
-                QMessageBox.critical(self, "連線失敗", err)
+                QMessageBox.critical(self, "連線失敗", brief(err))
                 return
-            lines = [f"• {n}" + (f"：{d}" if d else "") for n, d in tools]
-            shown = [n for n, _ in tools if not m.allowed_tools or n in m.allowed_tools]
-            QMessageBox.information(self, "連線成功", f"有 {len(tools)} 個工具，開放給角色的有 {len(shown)} 個：\n\n"
-                                    + "\n".join(lines[:60]) + ("\n…" if len(lines) > 60 else ""))
+            lines = [f"{'•' if on else '✕（不開放）'} {n}" + (f"：{d}" if d else "")
+                     for n, d, on in sorted(tools, key=lambda t: not t[2])]
+            shown = [n for n, _, on in tools if on]
+            ListDialog(self, "連線成功", f"有 {len(tools)} 個工具，開放給角色的有 {len(shown)} 個：", "\n".join(lines)).exec()
 
+        self.mc_test.setEnabled(False)
+        self.mc_test.setText("正在連線…")
         AsyncJob(lambda: mcp_probe(m), done)
 
     def _refresh_persona_mcp(self) -> None:
@@ -528,14 +1136,15 @@ class MainWindow(QMainWindow):
         current = set(self._personas[self._pers_idx].mcp_servers) if 0 <= self._pers_idx < len(self._personas) else set()
         self.a_mcp.blockSignals(True)
         self.a_mcp.clear()
-        for m in self._mcps:
+        servers = [m for m in self._mcps if not self._untouched(m)]
+        for m in servers:
             item = QListWidgetItem(m.name if m.enabled else f"{m.name}（未啟用）")
             item.setData(Qt.UserRole, m.name)
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
             item.setCheckState(Qt.Checked if m.name in current else Qt.Unchecked)
             self.a_mcp.addItem(item)
         self.a_mcp.blockSignals(False)
-        self.a_mcp_empty.setVisible(not self._mcps)
+        self.a_mcp_empty.setVisible(not servers)
 
     # =================================================== provider tab ====
     def _build_provider_tab(self) -> QWidget:
@@ -544,6 +1153,7 @@ class MainWindow(QMainWindow):
         left = QVBoxLayout()
         self.p_list = QListWidget()
         self.p_list.currentRowChanged.connect(self._on_provider_row)
+        draggable(self.p_list, self._on_provider_moved)
         left.addWidget(self.p_list, 1)
         row = QHBoxLayout()
         for label, fn in (("新增", self._add_provider), ("複製", self._dup_provider), ("刪除", self._del_provider)):
@@ -605,6 +1215,26 @@ class MainWindow(QMainWindow):
                                 "大部分本機伺服器和 Anthropic 不收影片，不勾就好：影片會截幾張畫面當圖片送。\n"
                                 "勾了但伺服器拒收時，會自動改送截圖重試。")
         form.addRow("", self.p_video)
+        self.p_audio = QComboBox()
+        self.p_audio.addItem("不能聽聲音", "")
+        self.p_audio.addItem("語音辨識 API（/v1/audio/transcriptions）", "transcriptions")
+        self.p_audio.addItem("對話時收聲音（/v1/chat/completions 的 input_audio）", "chat")
+        self.p_audio.setToolTip("這個服務能把聲音變成文字時才選（只有 OpenAI 類型）。整段錄音一次送出，不需要支援串流。\n"
+                                "選好後，到「模型分配 / 語音」頁指定用它來聽語音訊息和影片的聲音。")
+        self.p_audio.currentIndexChanged.connect(self._on_provider_audio)
+        form.addRow("聲音", self.p_audio)
+        arow = QHBoxLayout()
+        self.p_audio_max = spin(5, 3600, 30, " 秒")
+        self.p_audio_max.setToolTip("錄音比這個長時，切成幾段依序送出（在安靜的地方切）。\n"
+                                    "模型一次只能聽 30 秒就填 30；不知道就留 600。")
+        self.p_audio_test = QPushButton("測試聲音…")
+        self.p_audio_test.setToolTip("選一個音訊檔或影片檔，看它聽寫出什麼。")
+        self.p_audio_test.clicked.connect(self._test_audio)
+        arow.addWidget(self.p_audio_max, 1)
+        arow.addWidget(self.p_audio_test)
+        form.addRow("每段最長", arow)
+        self.p_layout = form
+        self.p_audio_row = arow
         self.p_tools = QCheckBox("支援工具呼叫 / function calling（上網搜尋需要）")
         form.addRow("", self.p_tools)
         self.p_headers = mono(QPlainTextEdit())
@@ -649,6 +1279,8 @@ class MainWindow(QMainWindow):
             supports_vision=self.p_vision.isChecked(),
             supports_video=self.p_video.isChecked(),
             max_images_per_request=self.p_max_img.value(),
+            audio_api=self.p_audio.currentData(),
+            audio_max_seconds=self.p_audio_max.value(),
             supports_tools=self.p_tools.isChecked(),
             extra_headers={str(k): str(v) for k, v in parse_yaml(self.p_headers, "額外 headers").items()},
             extra_body=parse_yaml(self.p_body, "額外請求參數"),
@@ -671,6 +1303,11 @@ class MainWindow(QMainWindow):
         self.p_vision.setChecked(p.supports_vision)
         self.p_video.setChecked(p.supports_video)
         self.p_max_img.setValue(p.max_images_per_request)
+        self.p_audio.blockSignals(True)   # filling the form is not the owner changing it
+        self._set_combo_data(self.p_audio, p.audio_api)
+        self.p_audio.blockSignals(False)
+        self.p_audio_max.setValue(p.audio_max_seconds)
+        self.p_layout.setRowVisible(self.p_audio_row, bool(p.audio_api))
         self.p_tools.setChecked(p.supports_tools)
         self.p_headers.setPlainText(yaml.safe_dump(p.extra_headers, allow_unicode=True) if p.extra_headers else "")
         self.p_body.setPlainText(yaml.safe_dump(p.extra_body, allow_unicode=True) if p.extra_body else "")
@@ -689,6 +1326,10 @@ class MainWindow(QMainWindow):
         self._prov_idx = row
         self._provider_to_form(self._providers[row] if 0 <= row < len(self._providers) else None)
 
+    def _on_provider_moved(self, _parent, start: int, end: int, _dest, to: int) -> None:
+        self._providers, self._prov_idx = reorder(self._providers, self._prov_idx, start, end, to)
+        self._refresh_routing()
+
     def _on_provider_name_edited(self, text: str) -> None:
         item = self.p_list.currentItem()
         if item:
@@ -697,6 +1338,52 @@ class MainWindow(QMainWindow):
             old = self._providers[self._prov_idx].name
             self._providers[self._prov_idx] = self._providers[self._prov_idx].model_copy(update={"name": text})
             self._refresh_routing(rename=(old, text))
+
+    def _on_provider_audio(self) -> None:
+        api = self.p_audio.currentData()
+        self.p_layout.setRowVisible(self.p_audio_row, bool(api))
+        if 0 <= self._prov_idx < len(self._providers):
+            self._providers[self._prov_idx] = self._providers[self._prov_idx].model_copy(update={"audio_api": api})
+            self._refresh_routing()
+
+    def _test_audio(self) -> None:
+        try:
+            p = self._provider_from_form()
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "格式錯誤", str(e))
+            return
+        if p.type != "openai":
+            QMessageBox.warning(self, "不能聽聲音", "只有 OpenAI 類型的服務能送聲音。")
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "選一個音訊檔或影片檔", "",
+            "音訊 / 影片 (*.mp3 *.wav *.ogg *.opus *.m4a *.flac *.aac *.mp4 *.mov *.mkv *.webm *.avi);;所有檔案 (*)")
+        if not path:
+            return
+        language = self.t_lang.text().strip()
+
+        async def job():
+            t = Transcriber(TranscriptionConfig(mode="provider", language=language), p)
+            try:
+                started = datetime.now()
+                text = await t.transcribe(await asyncio.to_thread(Path(path).read_bytes))
+                return text, (datetime.now() - started).total_seconds()
+            finally:
+                await t.close()
+
+        def done(result, error):
+            self.p_audio_test.setEnabled(True)
+            self.p_audio_test.setText("測試聲音…")
+            if error:
+                QMessageBox.critical(self, "聲音測試失敗", brief(f"{type(error).__name__}: {error}"))
+            elif not result[0]:
+                QMessageBox.warning(self, "沒有文字", "檔案裡沒有聲音，或模型沒有聽出任何文字。")
+            else:
+                QMessageBox.information(self, "聽寫結果", f"{brief(result[0])}\n\n（{result[1]:.1f} 秒）")
+
+        self.p_audio_test.setEnabled(False)
+        self.p_audio_test.setText("辨識中…")
+        AsyncJob(job, done)
 
     def _add_provider(self, p: ProviderConfig | None = None) -> None:
         self._commit_provider()
@@ -750,12 +1437,12 @@ class MainWindow(QMainWindow):
 
         def done(result, error):
             if error:
-                QMessageBox.critical(self, "連線失敗", f"{type(error).__name__}: {error}")
+                QMessageBox.critical(self, "連線失敗", brief(f"{type(error).__name__}: {error}"))
             elif not result[0]:
                 QMessageBox.warning(self, "回覆是空的",
                                     "連得上，但模型沒有輸出文字（可能 tokens 都用在思考上了），試著調大最大輸出 tokens。")
             else:
-                QMessageBox.information(self, "連線成功", f"{result[0]}\n\n（{result[1]:.1f} 秒）")
+                QMessageBox.information(self, "連線成功", f"{brief(result[0])}\n\n（{result[1]:.1f} 秒）")
 
         AsyncJob(job, done)
 
@@ -776,7 +1463,7 @@ class MainWindow(QMainWindow):
 
         def done(result, error):
             if error:
-                QMessageBox.critical(self, "抓取失敗", f"{type(error).__name__}: {error}")
+                QMessageBox.critical(self, "抓取失敗", brief(f"{type(error).__name__}: {error}"))
                 return
             current = self.p_model.currentText()
             self.p_model.clear()
@@ -802,19 +1489,21 @@ class MainWindow(QMainWindow):
         form.addRow("插話", self.r_interject)
         lay.addWidget(g)
 
-        t = QGroupBox("語音辨識（Discord 語音訊息 / 音訊附件）")
-        tf = QFormLayout(t)
+        t = QGroupBox("語音辨識（語音訊息、音訊檔、影片的聲音）")
+        tf = self.t_form = QFormLayout(t)
+        tf.addRow(hint("這裡的設定會套用到所有角色，不用每個角色分別設定。\n"
+                       "超過「網路搜尋」頁「影片、錄音最長」的聲音不會送去辨識。"))
         self.t_mode = QComboBox()
         self.t_mode.addItem("停用", "disabled")
-        self.t_mode.addItem("OpenAI 相容 API (/v1/audio/transcriptions)", "openai")
+        self.t_mode.addItem("用「AI 服務」頁的服務", "provider")
         self.t_mode.addItem("本機 faster-whisper（需 pip install faster-whisper）", "local")
         tf.addRow("模式", self.t_mode)
-        self.t_url = QLineEdit()
-        tf.addRow("伺服器位置", self.t_url)
-        box, self.t_key = secret_field()
-        tf.addRow("API Key", box)
-        self.t_model = QLineEdit()
-        tf.addRow("模型", self.t_model)
+        self.t_mode.currentIndexChanged.connect(self._update_speech_rows)
+        self.t_provider = QComboBox()
+        self.t_provider.currentIndexChanged.connect(self._update_speech_rows)
+        tf.addRow("AI 服務", self.t_provider)
+        self.t_none = hint("還沒有能聽聲音的服務：到「AI 服務」頁新增或選一個，把「聲音」改成它支援的方式。")
+        tf.addRow("", self.t_none)
         self.t_lang = QLineEdit()
         self.t_lang.setPlaceholderText("留空自動偵測，例如 zh")
         tf.addRow("語言", self.t_lang)
@@ -827,10 +1516,32 @@ class MainWindow(QMainWindow):
         tf.addRow("", self.t_all)
         lay.addWidget(t)
         lay.addStretch(1)
+        self._update_speech_rows()
         return w
+
+    def _update_speech_rows(self) -> None:
+        """Only the rows the chosen way of speech recognition uses."""
+        mode = self.t_mode.currentData()
+        for widget, shown in ((self.t_provider, mode == "provider"),
+                              (self.t_none, mode == "provider" and not self.t_provider.currentData()),
+                              (self.t_lang, mode != "disabled"), (self.t_all, mode != "disabled"),
+                              (self.t_local_model, mode == "local"), (self.t_local_device, mode == "local")):
+            self.t_form.setRowVisible(widget, shown)
 
     def _refresh_routing(self, rename: tuple[str, str] | None = None) -> None:
         names = [p.name for p in self._providers]
+        cur = self.t_provider.currentData() or ""
+        if rename and cur == rename[0]:
+            cur = rename[1]
+        self.t_provider.blockSignals(True)
+        self.t_provider.clear()
+        self.t_provider.addItem("（請選擇）", "")
+        for p in self._providers:
+            if p.audio_api and p.type == "openai":
+                self.t_provider.addItem(p.name, p.name)
+        self._set_combo_data(self.t_provider, cur)
+        self.t_provider.blockSignals(False)
+        self._update_speech_rows()
         for combo, allow_empty in ((self.r_chat, False), (self.r_vision, True),
                                    (self.r_memory, True), (self.r_interject, True)):
             cur = combo.currentData()
@@ -869,6 +1580,7 @@ class MainWindow(QMainWindow):
         left = QVBoxLayout()
         self.a_list = QListWidget()
         self.a_list.currentRowChanged.connect(self._on_persona_row)
+        draggable(self.a_list, self._on_persona_moved)
         left.addWidget(self.a_list, 1)
         row = QHBoxLayout()
         for label, fn in (("新增", self._add_persona), ("複製", self._dup_persona), ("刪除", self._del_persona)):
@@ -938,7 +1650,7 @@ class MainWindow(QMainWindow):
         self.a_mcp.setMaximumHeight(90)
         self.a_mcp.setToolTip("勾選的 MCP 伺服器的工具，這個角色被叫到時可以用（伺服器在「MCP」頁設定）")
         form.addRow("可用的 MCP 伺服器", self.a_mcp)
-        self.a_mcp_empty = hint("還沒有 MCP 伺服器，到「MCP」頁新增。")
+        self.a_mcp_empty = hint("還沒有可用的 MCP 伺服器，到「MCP」頁登入服務或新增。")
         form.addRow("", self.a_mcp_empty)
         self.a_prompt = QPlainTextEdit()
         form.addRow("角色描述\n（system prompt）", self.a_prompt)
@@ -1033,6 +1745,9 @@ class MainWindow(QMainWindow):
         self._commit_persona()
         self._pers_idx = row
         self._persona_to_form(self._personas[row] if 0 <= row < len(self._personas) else None)
+
+    def _on_persona_moved(self, _parent, start: int, end: int, _dest, to: int) -> None:
+        self._personas, self._pers_idx = reorder(self._personas, self._pers_idx, start, end, to)
 
     def _on_persona_name_edited(self, text: str) -> None:
         item = self.a_list.currentItem()
@@ -1203,6 +1918,14 @@ class MainWindow(QMainWindow):
         f2.addRow("", self.w_links)
         self.w_max_links = spin(0, 10)
         f2.addRow("每則訊息最多讀幾個連結", self.w_max_links)
+        self.w_video = QCheckBox("看影片連結（YouTube、Bilibili、X 等，用 yt-dlp 下載後看畫面、聽聲音）")
+        self.w_video.setToolTip("畫面照「行為 / 插話」頁的影片設定看；聲音要先在「模型分配 / 語音」頁設定語音辨識。\n"
+                                "不登入任何帳號，要登入才能看的影片看不到。")
+        f2.addRow("", self.w_video)
+        self.w_video_min = spin(1, 60, 5, " 分鐘")
+        self.w_video_min.setToolTip("影片連結比這個長時，不下載，只看標題和說明。\n"
+                                    "直接上傳的影片、語音訊息、音訊檔比這個長時，不送去辨識語音（上傳的影片還是會看畫面）。")
+        f2.addRow("影片、錄音最長", self.w_video_min)
         self.w_page_chars = spin(500, 50000, 500, " 字")
         f2.addRow("每個網頁最多取多少字", self.w_page_chars)
         self.w_timeout = dspin(3, 120, 1, 0, " 秒")
@@ -2154,7 +2877,7 @@ class MainWindow(QMainWindow):
 
         def done(result, error):
             if error:
-                QMessageBox.critical(self, "整理記憶失敗", f"{type(error).__name__}: {error}")
+                QMessageBox.critical(self, "整理記憶失敗", brief(f"{type(error).__name__}: {error}"))
             elif result is None:
                 QMessageBox.information(self, "正在整理中",
                                         "目前已經有記憶整理在進行（可能是每日排程整理），這次沒有執行。\n"
@@ -2201,7 +2924,11 @@ class MainWindow(QMainWindow):
         self.p_list.addItems([p.name for p in self._providers])
         self._prov_idx = -1
 
+        self.mc_port.setValue(cfg.mcp_callback_port)
+        self._on_callback_port(cfg.mcp_callback_port)
         self._mcps = [m.model_copy(deep=True) for m in cfg.mcp_servers]
+        self._mcp_presets = service_presets(self._mcps)
+        self._mcps += [m.model_copy(deep=True) for m in self._mcp_presets.values()]
         self.m_list.clear()
         self.m_list.addItems([m.name for m in self._mcps])
         self._mcp_idx = -1
@@ -2229,9 +2956,8 @@ class MainWindow(QMainWindow):
 
         t = cfg.transcription
         self._set_combo_data(self.t_mode, t.mode)
-        self.t_url.setText(t.base_url)
-        self.t_key.setText(t.api_key)
-        self.t_model.setText(t.model)
+        self._set_combo_data(self.t_provider, t.provider)
+        self._update_speech_rows()
         self.t_lang.setText(t.language)
         self.t_local_model.setText(t.local_model)
         self.t_local_device.setCurrentText(t.local_device)
@@ -2279,6 +3005,8 @@ class MainWindow(QMainWindow):
         self.w_interject.setChecked(wc.tools_when_interjecting)
         self.w_links.setChecked(wc.read_links_in_messages)
         self.w_max_links.setValue(wc.max_links)
+        self.w_video.setChecked(wc.video_links)
+        self.w_video_min.setValue(wc.video_max_minutes)
         self.w_page_chars.setValue(wc.max_page_chars)
         self.w_timeout.setValue(wc.timeout)
         self.w_private.setChecked(wc.allow_private_hosts)
@@ -2344,16 +3072,15 @@ class MainWindow(QMainWindow):
                 },
                 "transcription": {
                     "mode": self.t_mode.currentData(),
-                    "base_url": self.t_url.text().strip(),
-                    "api_key": self.t_key.text().strip(),
-                    "model": self.t_model.text().strip(),
+                    "provider": self.t_provider.currentData() or "",
                     "language": self.t_lang.text().strip(),
                     "local_model": self.t_local_model.text().strip() or "small",
                     "local_device": self.t_local_device.currentText(),
                     "transcribe_all": self.t_all.isChecked(),
                 },
                 "personas": [p.model_dump() for p in self._personas],
-                "mcp_servers": [m.model_dump() for m in self._mcps],
+                "mcp_callback_port": self.mc_port.value(),
+                "mcp_servers": [m.model_dump() for m in self._mcps if not self._untouched(m)],
                 "web": {
                     "enabled": self.w_enabled.isChecked(),
                     "search_enabled": self.w_search.isChecked(),
@@ -2364,6 +3091,8 @@ class MainWindow(QMainWindow):
                     "tools_when_interjecting": self.w_interject.isChecked(),
                     "read_links_in_messages": self.w_links.isChecked(),
                     "max_links": self.w_max_links.value(),
+                    "video_links": self.w_video.isChecked(),
+                    "video_max_minutes": self.w_video_min.value(),
                     "max_page_chars": self.w_page_chars.value(),
                     "timeout": self.w_timeout.value(),
                     "allow_private_hosts": self.w_private.isChecked(),
@@ -2434,7 +3163,11 @@ class MainWindow(QMainWindow):
         except Exception as e:  # noqa: BLE001
             QMessageBox.critical(self, "儲存失敗", str(e))
             return False
+        port_changed = cfg.mcp_callback_port != self.cfg.mcp_callback_port
         self.cfg = cfg
+        self._show_port_warning()
+        if port_changed and not quiet and any(m.oauth for m in cfg.mcp_servers):
+            QMessageBox.warning(self, "改了回呼埠", self._port_warning())
         log.info("設定已儲存到 %s", self.config_path)
         self._refresh_run_table()
         if self.runner.is_running:
@@ -2448,6 +3181,11 @@ class MainWindow(QMainWindow):
                 notes.append("資料庫 URL 改了，要全部停止再啟動才生效。")
             if notes and not quiet:
                 QMessageBox.information(self, "需要重新啟動", "\n".join(notes))
+        twice = [f"「{m.name}」：" + "、".join((self._user_names or {}).get(u, str(u)) for u in m.listed_twice())
+                 for m in cfg.mcp_servers if m.user_mode != "all" and m.listed_twice()]
+        if twice and not quiet:
+            QMessageBox.warning(self, "同時在白名單和黑名單", "設定已儲存，但這些人同時在 MCP 伺服器的兩份名單上，"
+                                "以黑名單為準，不能使用：\n\n" + "\n".join(twice))
         if not quiet:
             self.statusBar().showMessage("設定已儲存", 3000)
         return True
@@ -2461,6 +3199,12 @@ class MainWindow(QMainWindow):
         self.load_into_form(self.cfg)
         self.statusBar().showMessage("已重新載入設定檔", 3000)
 
+    def _close_when_stopped(self) -> None:
+        if self.runner.is_running and time.monotonic() < self._close_deadline:
+            QTimer.singleShot(100, self._close_when_stopped)
+        else:
+            self.close()
+
     def _update_next_merge_hint(self) -> None:
         nxt = next_scheduled_time(self.m_time.time().toString("HH:mm"))
         self.m_next.setText(f"下次整理：{nxt:%Y-%m-%d %H:%M}（儲存設定後生效，執行中也會即時套用）")
@@ -2470,11 +3214,24 @@ class MainWindow(QMainWindow):
             self.refresh_memories()
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
-        if not self._confirm_discard():
+        if self._close_deadline is None:
+            if not self._confirm_discard():
+                event.ignore()
+                return
+            if self._login_cancel is not None:
+                self._login_cancel.set()
+            if self.runner.is_running:
+                if QApplication.instance().isSavingSession():   # Windows is shutting down: it won't come back to us
+                    self.runner.stop_all(wait=8)
+                else:   # the window stays alive until the characters have stopped, then closes itself
+                    self._close_deadline = time.monotonic() + 8
+                    self.centralWidget().setEnabled(False)
+                    self.statusBar().showMessage("正在停止角色，完成後會自動關閉…")
+                    self.runner.stop_all()
+                    QTimer.singleShot(100, self._close_when_stopped)
+        if self._close_deadline is not None and self.runner.is_running and time.monotonic() < self._close_deadline:
             event.ignore()
             return
-        if self.runner.is_running:
-            self.runner.stop_all(wait=8)
         self._close_db()
         super().closeEvent(event)
 

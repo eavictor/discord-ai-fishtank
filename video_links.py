@@ -1,0 +1,183 @@
+"""Videos behind links people paste (YouTube, Bilibili, X, TikTok, ...), fetched with yt-dlp.
+
+Only sites yt-dlp knows by name are tried; its "generic" extractor, which would open any address, stays off, so a
+pasted link can't be used to reach this computer or the local network. No account or browser cookies are used.
+Everything here blocks (yt-dlp is not async): run it on a worker thread.
+"""
+from __future__ import annotations
+
+import logging
+import re
+import socket
+import tempfile
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import urlparse
+
+import tempfiles
+from websearch import _ip_blocked
+
+log = logging.getLogger(__name__)
+
+MAX_DOWNLOAD = 200 * 1024 * 1024   # per file; a 10-minute 480p video is about 40 MB
+TIME_LIMIT = 180.0                 # seconds for all downloads of one link
+DESCRIPTION_CHARS = 800
+# small on purpose: models look at a few frames or a downscaled video anyway. H.264 first: every server reads it
+VIDEO_FORMAT = ("bv*[height<=480][vcodec^=avc1][protocol^=http]/b[height<=480][protocol^=http]/bv*[height<=480]/"
+                "b[height<=480]/wv*/w")
+AUDIO_FORMAT = "ba[abr<=80][protocol^=http]/ba[protocol^=http]/ba/b[height<=480]/w"
+# "this page simply has no video" (a text-only post, an article): not worth telling anyone
+_NO_VIDEO_RE = re.compile(r"\bno (?:video|media|downloadable|playable)|unsupported url|no suitable extractor"
+                          r"|does not (?:have|contain) (?:a|any) video", re.I)
+
+
+class VideoProblem(Exception):
+    """The link is a video, but it can't be watched; the text says why."""
+
+
+@dataclass
+class LinkedVideo:
+    url: str
+    title: str
+    uploader: str
+    seconds: float
+    description: str
+    file_name: str = ""
+    video: bytes = b""     # b"" = not downloaded
+    sound: bytes = b""     # any container with an audio track; may be the same file as `video`
+    note: str = ""         # why it was not downloaded
+
+
+class _Log:
+    """yt-dlp's messages. Each warning once: the same ones come back with every video."""
+
+    def __init__(self):
+        self._told: set[str] = set()
+
+    def debug(self, msg: str) -> None:
+        log.debug("%s", msg)
+
+    info = debug
+
+    def warning(self, msg: str) -> None:
+        if msg not in self._told:
+            self._told.add(msg)
+            log.info("yt-dlp：%s", msg)
+
+    def error(self, msg: str) -> None:
+        log.debug("%s", msg)   # raised as an exception too
+
+
+def _reason(e: Exception) -> str:
+    text = re.sub(r"\x1b\[[0-9;]*m", "", str(e)).strip()
+    text = re.sub(r"^ERROR:\s*", "", text)
+    text = re.sub(r"^\[[^\]]+\]\s*(?:[\w-]+:\s*)?", "", text)
+    text = re.split(r"\s+(?:Use --|See\s+https?:)", text.split("\n")[0])[0]   # advice for the command line
+    return text[:200] or type(e).__name__
+
+
+def _public(url: str) -> bool:
+    host = urlparse(url).hostname
+    if not host:
+        return False
+    try:
+        return not any(_ip_blocked(i[4][0]) for i in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM))
+    except socket.gaierror:
+        return True   # unknown host: the download fails by itself
+
+
+class VideoLinks:
+    def __init__(self):
+        self._stop = threading.Event()
+        self._sites: list | None = None
+        self._lock = threading.Lock()
+        self._log = _Log()
+
+    def stop(self) -> None:
+        """Make running downloads give up."""
+        self._stop.set()
+
+    def knows(self, url: str) -> bool:
+        """Does yt-dlp have an extractor made for this address?"""
+        with self._lock:
+            if self._sites is None:
+                try:
+                    from yt_dlp.extractor import gen_extractor_classes
+                    self._sites = [ie for ie in gen_extractor_classes() if ie.IE_NAME != "generic"]
+                except ImportError:
+                    log.warning("沒有安裝 yt-dlp，看不了影片連結；執行 1-install.cmd 就會裝好")
+                    self._sites = []
+        return any(ie.suitable(url) for ie in self._sites)
+
+    def fetch(self, url: str, want_video: bool, want_sound: bool, max_seconds: float) -> LinkedVideo | None:
+        """The video behind a link, or None when there is no single video there (channel, playlist, text post).
+        Raises VideoProblem when there is one that can't be watched."""
+        if self._stop.is_set() or not self.knows(url):
+            return None
+        import yt_dlp
+        with tempfile.TemporaryDirectory(prefix="video_", dir=tempfiles.folder(), ignore_cleanup_errors=True) as folder:
+            deadline = time.monotonic() + TIME_LIMIT
+
+            def watch(d: dict) -> None:
+                if self._stop.is_set():
+                    raise yt_dlp.utils.DownloadCancelled("程式正在關閉")
+                if time.monotonic() > deadline:
+                    raise yt_dlp.utils.DownloadCancelled("下載太久")
+                if (d.get("downloaded_bytes") or 0) > MAX_DOWNLOAD:
+                    raise yt_dlp.utils.DownloadCancelled("檔案太大")
+
+            options = {
+                "logger": self._log, "noprogress": True, "color": "never",
+                "allowed_extractors": ["default", "-generic"],
+                "noplaylist": True, "playlist_items": "1", "extract_flat": "in_playlist",
+                "socket_timeout": 15, "retries": 2, "fragment_retries": 2, "extractor_retries": 1,
+                "format": ",".join(f for f, want in ((VIDEO_FORMAT, want_video), (AUDIO_FORMAT, want_sound)) if want)
+                          or VIDEO_FORMAT,
+                "outtmpl": {"default": "%(format_id)s.%(ext)s"}, "paths": {"home": folder},
+                "restrictfilenames": True, "windowsfilenames": True, "fixup": "never", "updatetime": False,
+                "progress_hooks": [watch],
+            }
+            try:
+                with yt_dlp.YoutubeDL(options) as ydl:
+                    info = ydl.extract_info(url, download=False)
+                    if info and info.get("_type") in ("playlist", "multi_video"):
+                        # a post holding several videos lists them in full; a channel or playlist only links to them
+                        info = next((e for e in info.get("entries") or [] if e), None)
+                    if not info or info.get("_type", "video") != "video":
+                        return None
+                    out = LinkedVideo(url=info.get("webpage_url") or url, title=info.get("title") or "影片",
+                                      uploader=info.get("uploader") or info.get("channel") or "",
+                                      seconds=float(info.get("duration") or 0),
+                                      description=(info.get("description") or "").strip()[:DESCRIPTION_CHARS])
+                    if info.get("live_status") in ("is_live", "is_upcoming") or info.get("is_live"):
+                        out.note = "這是直播，你看不了，所以不知道內容；回覆時要告訴對方你不能看直播，不要猜內容"
+                    elif out.seconds > max_seconds:
+                        limit = f"{max_seconds / 60:.0f} 分鐘"
+                        out.note = (f"這部影片超過你能看的長度上限 {limit}，所以你沒有看，不知道內容；"
+                                    f"回覆時一定要告訴對方影片太長、你最長只能看 {limit} 的影片，不要猜內容")
+                    if out.note or not (want_video or want_sound):
+                        return out
+                    picked = info.get("requested_formats") or info.get("requested_downloads") or [info]
+                    if not all(_public(f["url"]) for f in picked if f.get("url")):
+                        raise VideoProblem("不允許讀取本機或內部網路的網址")
+                    done = ydl.process_ie_result(info, download=True)
+            except yt_dlp.utils.DownloadCancelled as e:
+                raise VideoProblem(str(e)) from e
+            except yt_dlp.utils.YoutubeDLError as e:
+                if _NO_VIDEO_RE.search(str(e)):
+                    return None
+                raise VideoProblem(_reason(e)) from e
+            files = [d for d in done.get("requested_downloads") or [] if Path(d.get("filepath") or "").is_file()]
+            seen = next((d for d in files if d.get("vcodec") != "none"), None) if want_video else None
+            heard = next((d for d in reversed(files) if d.get("acodec") != "none"), None) if want_sound else None
+            if seen:
+                out.video = Path(seen["filepath"]).read_bytes()
+                out.file_name = "video." + (seen.get("ext") or "mp4")
+            if heard:
+                same = seen and heard["filepath"] == seen["filepath"]
+                out.sound = out.video if same else Path(heard["filepath"]).read_bytes()
+            if not (out.video or out.sound):
+                raise VideoProblem("下載不到檔案")
+            return out

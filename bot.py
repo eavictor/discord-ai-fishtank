@@ -21,6 +21,7 @@ from difflib import SequenceMatcher
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable
 from datetime import datetime, timedelta
+from urllib.parse import urlparse
 
 import aiohttp
 import discord
@@ -28,10 +29,11 @@ import discord
 import emojis
 from config import AppConfig, PersonaConfig
 from llm import LLMPool, has_tool_markup, image_part, strip_think, strip_tool_markup, text_part, video_part
-from media import (Transcriber, download, is_audio, is_image, is_video, numbered_sheet, prepare_animated,
+from media import (SoundTooLong, Transcriber, download, is_audio, is_image, is_video, numbered_sheet, prepare_animated,
                    prepare_image, prepare_video, video_media_type)
 from store import LIMIT_UNIT_NAMES, LIMIT_UNITS, AsyncStore, MessageRow, Store
 from mcp_tools import McpManager
+from video_links import VideoLinks, VideoProblem
 from websearch import WebTools, extract_urls
 
 log = logging.getLogger(__name__)
@@ -41,6 +43,19 @@ DISCORD_LIMIT = 2000
 CHAT_TYPES = (discord.MessageType.default, discord.MessageType.reply)
 
 StatusCallback = Callable[[str, str], None]   # (persona_id, "starting" | "running" | "stopped" | "error: ...")
+
+
+SOUND_MAX_CHARS = 8000   # of a video's speech given to the model (about half an hour of talking in Chinese)
+# their pages say nothing the video's own title and description don't: not read again once the video was found
+VIDEO_SITES = ("youtube.com", "youtu.be", "bilibili.com", "b23.tv", "tiktok.com", "twitch.tv", "vimeo.com",
+               "dailymotion.com", "nicovideo.jp")
+
+MCP_NOTICE = "-# ⚠ 目前無法使用的 MCP："   # small print at the end of a reply
+
+
+def without_notice(text: str) -> str:
+    """A character's message without that small print: it is not something the character said."""
+    return "\n".join(line for line in text.split("\n") if not line.startswith(MCP_NOTICE)).rstrip()
 
 
 def split_message(text: str, limit: int = DISCORD_LIMIT) -> list[str]:
@@ -112,17 +127,23 @@ class Hub:
         self.db = AsyncStore(store)                         # every database call from the loop goes through here
         self.llms = llms
         self.bots: dict[int, FishtankBot] = {}            # discord user id -> bot (once ready)
-        self.transcriber = Transcriber(cfg.transcription)
+        self.transcriber = Transcriber(cfg.transcription, cfg.audio_provider())
+        self.video_links = VideoLinks()
         self.web = WebTools(cfg.web)
-        self.mcp = McpManager(cfg.mcp_servers)               # connects to each MCP server on first use
+        self.mcp = McpManager(cfg.mcp_servers)               # connected by _mcp_loop
+        self.running: list[FishtankBot] = []                 # characters that were started, signed in to Discord or not
         self.http_session: aiohttp.ClientSession | None = None
         self.last_interject: dict[int, float] = {}        # channel id -> any character interjected
         self._handled: _Bounded = _Bounded(5000)          # message ids already dispatched
         self._media: _Bounded = _Bounded(200)             # message id -> Task[list[image parts]]
         self._memory_task: asyncio.Task | None = None
+        self._mcp_task: asyncio.Task | None = None
+        self.on_mcp_problems = lambda problems: None      # {server name: why it can't be used}, when that changes
         self._memory_lock = asyncio.Lock()
         self._tasks: set[asyncio.Task] = set()
         self._video_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="video")   # frames + base64
+        self._link_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="videolink")   # yt-dlp downloads
+        self._linked: _Bounded = _Bounded(8)              # video link -> Task[(text, video part or None)]
         self._emoji_notes: dict[int, str] = {}            # custom emoji id -> what its picture shows
         self._emoji_bad: set[int] = set()                 # emoji whose picture couldn't be downloaded
         self._emoji_lock = asyncio.Lock()
@@ -140,11 +161,17 @@ class Hub:
             self.http_session = aiohttp.ClientSession()
         if self._memory_task is None:
             self._memory_task = asyncio.create_task(self._memory_loop())
+        if self._mcp_task is None:
+            self._mcp_task = asyncio.create_task(self._mcp_loop())
 
     async def close(self) -> None:
         if self._memory_task:
             self._memory_task.cancel()
             self._memory_task = None
+        if self._mcp_task:
+            self._mcp_task.cancel()
+            self._mcp_task = None
+        self.video_links.stop()
         for t in list(self._tasks):
             t.cancel()
         if self.http_session:
@@ -155,11 +182,12 @@ class Hub:
         await self.mcp.close()
         self.db.close()
         self._video_pool.shutdown(wait=False, cancel_futures=True)
+        self._link_pool.shutdown(wait=False, cancel_futures=True)
 
     def apply_config(self, cfg: AppConfig) -> None:
-        if cfg.transcription != self.cfg.transcription:
+        if (cfg.transcription, cfg.audio_provider()) != (self.transcriber.cfg, self.transcriber.provider):
             old = self.transcriber
-            self.transcriber = Transcriber(cfg.transcription)
+            self.transcriber = Transcriber(cfg.transcription, cfg.audio_provider())
             self.spawn(old.close())
         self.cfg = cfg
         self.web.cfg = cfg.web
@@ -187,6 +215,8 @@ class Hub:
     # ---- message dispatch ------------------------------------------------
     async def log_message(self, message: discord.Message) -> None:
         content = emojis.readable(message.clean_content)
+        if message.author.bot:
+            content = without_notice(content)
         extra = describe_attachments(message)
         if extra:
             content = f"{content} {extra}".strip()
@@ -335,7 +365,12 @@ class Hub:
             try:
                 if is_audio(a.filename, a.content_type):
                     if self.transcriber.enabled and not already:
-                        text = await self.transcriber.transcribe(await a.read(), a.filename)
+                        limit = self.cfg.web.video_max_minutes
+                        try:
+                            text = await self.transcriber.transcribe(await a.read(), limit * 60)
+                        except SoundTooLong:
+                            log.info("🎧 錄音 %s 超過 %d 分鐘，不聽", a.filename, limit)
+                            text = f"（這段錄音超過你能聽的長度上限 {limit} 分鐘，沒有聽，不知道內容）"
                         if text:
                             transcripts.append(text)
                 elif want_images and is_image(a.filename, a.content_type) and len(images) < bc.max_images:
@@ -384,13 +419,102 @@ class Hub:
                 log.info("影片 %s 有 %.1f MB，超過上限 %d MB，不讀", name, a.size / 1048576, bc.max_video_mb)
             return video_part("", "", name)   # no data, no frames: the model is told it can't see it
         raw = await a.read()
+        part, sound = await asyncio.gather(self._watch(raw, name, video_media_type(name, a.content_type)),
+                                           self._hear(raw, name))
+        part["sound"] = sound
+        return part
+
+    async def _watch(self, raw: bytes, name: str, media_type: str) -> dict:
+        """The picture side of a video. One over the size limit (a linked video) goes as frames only."""
+        bc = self.cfg.behavior
         # decoding and base64 of a video take seconds of CPU: done on the video threads, never on the event loop
-        loop = asyncio.get_running_loop()
-        b64, shots, sheet, err, _ = await loop.run_in_executor(self._video_pool, prepare_video, raw, bc.video_frames,
-                                                             min(bc.image_max_side, 1024))
+        b64, shots, sheet, err, _ = await asyncio.get_running_loop().run_in_executor(
+            self._video_pool, prepare_video, raw, bc.video_frames, min(bc.image_max_side, 1024), False,
+            len(raw) <= bc.max_video_mb * 1024 * 1024)
         if err:
             log.warning("影片 %s 截圖失敗（只有能直接看影片的模型看得到）: %s", name, err)
-        return _moving(video_media_type(name, a.content_type), b64, name, shots, sheet, "影片")
+        return _moving(media_type, b64, name, shots, sheet, "影片")
+
+    async def _hear(self, raw: bytes, name: str) -> str:
+        """What is said in a video, as a line for the model; "" when speech recognition is off."""
+        if not self.transcriber.enabled:
+            return ""
+        started, limit = time.time(), self.cfg.web.video_max_minutes
+        log.info("🎧 開始聽影片 %s 的聲音…", name)
+        try:
+            text = await self.transcriber.transcribe(raw, limit * 60)
+        except SoundTooLong:
+            log.info("🎧 影片 %s 的聲音超過 %d 分鐘，不聽", name, limit)
+            return (f"[系統提醒] 影片「{name}」超過你能聽的長度上限 {limit} 分鐘，所以你沒有聽聲音，不知道裡面說了什麼；"
+                    f"回覆時一定要告訴對方你最長只能聽 {limit} 分鐘的影片，不要猜說了什麼。")
+        except Exception as e:  # noqa: BLE001 - the picture is still worth answering
+            log.warning("影片 %s 的聲音辨識失敗: %s", name, e)
+            return f"[影片「{name}」的聲音沒有辨識成功，你不知道裡面說了什麼；被問到就老實說聽不到，不要猜。]"
+        if not text:
+            return f"[影片「{name}」裡沒有聽到有人說話。]"
+        log.info("🎧 影片 %s 的聲音轉成 %d 字（%.1f 秒）", name, len(text), time.time() - started)
+        if len(text) > SOUND_MAX_CHARS:
+            text = text[:SOUND_MAX_CHARS] + "…（以下省略）"
+        return f"[影片「{name}」的聲音轉成文字（是影片裡的人說的，不是傳影片的人說的）：\n{text}]"
+
+    # ---- video links (yt-dlp) ----------------------------------------------------
+    async def linked_video(self, message: discord.Message) -> tuple[str, str, dict | None]:
+        """The first video linked in a message: (its url, text for the model, video part or None)."""
+        wc = self.cfg.web
+        if wc.enabled and wc.read_links_in_messages and wc.video_links:
+            for url in extract_urls(message.content, wc.max_links):
+                text, part = await self.watch_link(url)
+                if text:
+                    return url, text, part
+        return "", "", None
+
+    async def watch_link(self, url: str) -> tuple[str, dict | None]:
+        """(text, video part) of a video link, ("", None) when it isn't one. Shared by everyone who asks."""
+        if not (self.cfg.web.enabled and self.cfg.web.video_links):
+            return "", None
+        key = (url, self.cfg.behavior.video_frames, self.cfg.web.video_max_minutes, self.transcriber)
+        task = self._linked.get(key)
+        if task is None:
+            task = self.spawn(self._watch_link(url))
+            self._linked[key] = task
+        text, part, keep = await asyncio.shield(task)
+        if not keep and self._linked.get(key) is task:
+            del self._linked[key]   # failed: the next one to ask tries again
+        return text, part
+
+    async def _watch_link(self, url: str) -> tuple[str, dict | None, bool]:
+        want_video, want_sound = self.cfg.behavior.video_frames > 0, self.transcriber.enabled
+        loop, started = asyncio.get_running_loop(), time.time()
+        try:
+            if not await self.web.host_allowed(url):
+                return "", None, True
+            v = await loop.run_in_executor(self._link_pool, self.video_links.fetch, url, want_video, want_sound,
+                                           self.cfg.web.video_max_minutes * 60)
+        except VideoProblem as e:
+            log.info("🎬 影片連結 %s 看不到：%s", url, e)
+            return f"[影片連結 {url}：影片看不到（{e}）；被問到內容就老實說看不到，不要猜。]", None, False
+        except Exception as e:  # noqa: BLE001 - an extractor broke: read the page like any other link
+            log.warning("yt-dlp 讀取 %s 失敗: %s", url, e)
+            return "", None, False
+        if v is None:
+            return "", None, True
+        lines = [f"[影片連結 {url}]", f"標題：{v.title}"]
+        if v.uploader:
+            lines.append(f"作者：{v.uploader}")
+        if v.seconds:
+            lines.append(f"長度：{int(v.seconds) // 60}:{int(v.seconds) % 60:02d}")
+        if v.description:
+            lines.append(f"影片說明：{v.description}")
+        if v.note:
+            lines.append(f"[系統提醒] {v.note}。")
+        jobs = [self._watch(v.video, v.title, video_media_type(v.file_name, None))] if v.video else []
+        if v.sound:
+            jobs.append(self._hear(v.sound, v.title))
+        done = await asyncio.gather(*jobs)
+        if v.sound:
+            lines.append(done[-1])
+        log.info("🎬 看影片連結：%s（%s，%.1f 秒）", v.title, url, time.time() - started)
+        return "\n".join(lines), done[0] if v.video else None, True
 
     async def _picture(self, raw: bytes, name: str) -> dict:
         """An image. An animated one (GIF, animated WebP / APNG, GIF sticker) is read like a short video:
@@ -417,12 +541,16 @@ class Hub:
             log.info("GIF %s 截圖失敗: %s", name, err)
         return _moving("video/mp4", b64, name, shots, sheet, "動圖", note)
 
-    async def read_links(self, message: discord.Message) -> str:
-        """Text of the links pasted in a message (once per message, shared by all characters)."""
+    async def read_links(self, message: discord.Message, video: str = "") -> str:
+        """Text of the links pasted in a message (once per message, shared by all characters).
+        `video`: a link whose video was found; the page of a plain video site isn't read on top of it."""
         wc = self.cfg.web
         if not (wc.enabled and wc.read_links_in_messages):
             return ""
         urls = extract_urls(message.content, wc.max_links)
+        host = (urlparse(video).hostname or "").lower()
+        if any(host == s or host.endswith("." + s) for s in VIDEO_SITES):
+            urls = [u for u in urls if u != video]
         if not urls:
             return ""
         key = ("links", message.id)
@@ -537,6 +665,26 @@ class Hub:
         return True
 
     # ---- shared memory -------------------------------------------------------
+    async def _mcp_loop(self) -> None:
+        """Keep the MCP servers of the running characters connected, so that a reply never has to wait for them."""
+        told: dict[str, str] = {}
+        keeping: asyncio.Task | None = None
+        try:
+            while True:
+                names = {name for b in self.running for name in b.persona.mcp_servers}
+                if keeping is None or keeping.done():   # can take seconds: don't let the report wait for it
+                    if keeping and keeping.exception():
+                        log.error("維持 MCP 連線時出錯", exc_info=keeping.exception())
+                    keeping = asyncio.create_task(self.mcp.keep(names), name="mcp-keep")
+                problems = self.mcp.problems(names)
+                if problems != told:
+                    told = problems
+                    self.on_mcp_problems(problems)
+                await asyncio.sleep(2)
+        finally:
+            if keeping:
+                keeping.cancel()
+
     async def _memory_loop(self) -> None:
         """Merge notes + messages into memory once a day at memory.consolidate_time.
         A run missed while the app was off happens right after the next start."""
@@ -984,11 +1132,25 @@ class FishtankBot(discord.Client):
                 channel = await self._own_channel(message.channel.id)
                 target = channel.get_partial_message(message.id)
                 await self._ensure_backfill(channel)
-                images = list(await asyncio.shield(self.hub.media(message)))
-                # replying to an earlier image ("what is this?") brings that image along
                 ref = message.reference.resolved if message.reference else None
-                if isinstance(ref, discord.Message) and ref.author.id != self.user.id:
-                    images += await asyncio.shield(self.hub.media(ref))
+
+                async def look() -> tuple[list[dict], str, str]:
+                    """Pictures and videos to show the model, and the video link among them with its text."""
+                    seen = list(await asyncio.shield(self.hub.media(message)))
+                    link, about, clip = await self.hub.linked_video(message)
+                    # replying to an earlier image or video ("what is this?") brings it along
+                    if isinstance(ref, discord.Message) and ref.author.id != self.user.id:
+                        seen += await asyncio.shield(self.hub.media(ref))
+                        if not about:
+                            _, about, clip = await self.hub.linked_video(ref)
+                    return seen + ([clip] if clip else []), link, about
+
+                if cfg.behavior.show_typing and not interject:
+                    async with channel.typing():   # downloading and listening to a video can take a while
+                        images, video_link, video_text = await look()
+                else:
+                    images, video_link, video_text = await look()
+                sounds = [p["sound"] for p in images if p.get("sound")]
                 # one video / GIF per reply; any further GIF shows as its first picked frame instead
                 videos = [p for p in images if p["type"] == "video"]
                 stills = [p["still"] for p in videos[1:] if p.get("still")]
@@ -998,7 +1160,7 @@ class FishtankBot(discord.Client):
                 current = await self.db.get_message(message.id)
                 content = current.content if current else emojis.readable(message.clean_content)
                 if isinstance(ref, discord.Message):
-                    quoted = (emojis.readable(ref.clean_content) or describe_attachments(ref))[:200]
+                    quoted = (without_notice(emojis.readable(ref.clean_content)) or describe_attachments(ref))[:200]
                     content = f"（回覆 {ref.author.display_name} 的「{quoted}」）{content}"
 
                 provider = cfg.provider_for("interject" if interject else "chat", persona)
@@ -1015,9 +1177,8 @@ class FishtankBot(discord.Client):
                     lines = [f":{n}: 是{notes[i]}" for i, n, _ in used if i in notes]
                     if lines:
                         current_parts.append(text_part(f"[表情說明] {'；'.join(lines)}"))
-                links = await self.hub.read_links(message)
-                if links:
-                    current_parts.append(text_part(links))
+                links = await self.hub.read_links(message, video_link)
+                current_parts += [text_part(t) for t in (video_text, links, *sounds) if t]
                 # videos stay whole here: the model client turns them into what its server takes
                 # (the video, its frames, or one contact-sheet image when the server caps images per request)
                 if images and provider.supports_vision:
@@ -1031,6 +1192,17 @@ class FishtankBot(discord.Client):
                         # no model here can see images: say so, so the character doesn't guess from file names
                         current_parts.append(text_part("[這則訊息附了圖片或影片，但你看不到內容；"
                                                        "如果對方問起，就老實說你看不到，不要猜。]"))
+
+                # MCP tools only when someone talks to this character, not when it chimes in by itself
+                use_mcp = bool(persona.mcp_servers) and not interject and self._provider_tools_ok(interject)
+                tell_mcp = use_mcp and not message.author.bot   # characters don't need to tell each other
+                if tell_mcp:
+                    # runs while the model writes, so the reply can say what it finds without waiting for it
+                    self.hub.spawn(self.hub.mcp.check(persona.mcp_servers, message.author.id))
+                    down = self.hub.mcp.unavailable(persona.mcp_servers, message.author.id)
+                    if down:
+                        current_parts.append(text_part(f"[系統提醒] 這些服務目前用不了：{'、'.join(down)}。對方問的事需要用到它們時，"
+                                                       "就老實說現在查不到或做不到，不要編；沒有用到就不用提。"))
 
                 system = await self.system_prompt(message, history, interject)
                 bc = cfg.behavior
@@ -1051,9 +1223,9 @@ class FishtankBot(discord.Client):
                     rounds = max(rounds, cfg.web.tool_rounds)
                 if self._use_memory_tool(interject):
                     tools.append(REMEMBER_TOOL)
-                if persona.mcp_servers and not interject and self._provider_tools_ok(interject):
-                    # MCP tools only when someone talks to this character, not when it chimes in by itself
-                    mcp_specs = await self.hub.mcp.tool_specs(persona.mcp_servers)
+                if use_mcp:
+                    mcp_specs = await self.hub.mcp.tool_specs(persona.mcp_servers, message.author.id,
+                                                              message.author.bot)
                     if mcp_specs:
                         tools += mcp_specs
                         rounds = max(rounds, cfg.web.tool_rounds)
@@ -1062,7 +1234,12 @@ class FishtankBot(discord.Client):
                     if name == "remember":
                         return await self._remember(args, message, history)
                     if self.hub.mcp.owns(name):
-                        return await self.hub.mcp.call(name, args, persona.mcp_servers)
+                        return await self.hub.mcp.call(name, args, persona.mcp_servers, message.author.id,
+                                                       message.author.bot)
+                    if name == "fetch_url":
+                        about, clip = await self.hub.watch_link(str(args.get("url", "")).strip())
+                        if about:
+                            return about + ("\n（只有文字，畫面看不到）" if clip else "")
                     return await web.run_tool(name, args)
 
                 kwargs = {"tools": tools, "tool_handler": handle_tool, "max_tool_rounds": rounds} if tools else {}
@@ -1115,8 +1292,12 @@ class FishtankBot(discord.Client):
             ping = cfg.interject.mention_user if interject else cfg.discord.mention_author_on_reply
             table = self._emoji_table(channel)
             if reply:
+                text = emojis.render(reply, table)
+                down = self.hub.mcp.unavailable(persona.mcp_servers, message.author.id) if tell_mcp else []
+                if down:
+                    text += f"\n{MCP_NOTICE}{discord.utils.escape_markdown('、'.join(down))}"
                 try:
-                    await self._send(channel, target, emojis.render(reply, table), interject, ping)
+                    await self._send(channel, target, text, interject, ping)
                 except discord.HTTPException as e:
                     log.error("[%s] 送出訊息失敗: %s", persona.name, e)
                     return
@@ -1210,6 +1391,7 @@ def quiet_closed_sockets(loop: asyncio.AbstractEventLoop) -> None:
 async def run_bot(bot: FishtankBot, token: str) -> str:
     """Run one character until it is closed. Returns "" on a clean stop, otherwise an error message."""
     pid = bot.persona_id
+    bot.hub.running.append(bot)
     bot.on_status(pid, "starting")
     error = ""
     try:
@@ -1225,6 +1407,7 @@ async def run_bot(bot: FishtankBot, token: str) -> str:
         log.exception("[%s] 異常結束", bot.persona.name)
         error = str(e) or type(e).__name__
     finally:
+        bot.hub.running.remove(bot)
         if not bot.is_closed():
             await bot.close()
     if error:

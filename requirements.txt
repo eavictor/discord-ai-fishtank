@@ -19,8 +19,10 @@ lxml>=5.0
 truststore>=0.9
 playwright>=1.45   # 用電腦上的 Chrome / Edge；要用內建 Chromium 再執行 playwright install chromium
 av>=14.0           # 影片截圖（內含 ffmpeg，不用另外安裝）
-mcp>=1.9           # MCP 伺服器（讓角色用外部工具）
-# 選用：本機語音辨識
+audioop-lts>=0.2; python_version >= "3.13"   # 影片 / 語音的聲音處理（Python 3.12 以前內建）
+yt-dlp[default]>=2026.12.12   # 看影片連結（YouTube 等）；網站改版後看不了就更新它
+mcp>=2.3,<3        # MCP 伺服器（讓角色用外部工具）
+# 選用：在這台電腦上做語音辨識（不用另外架服務）
 # faster-whisper>=1.0
 # 資料庫驅動（預設的 SQLite 不需要；換資料庫時用到）
 pg8000>=1.30       # PostgreSQL

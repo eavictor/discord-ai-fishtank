@@ -29,6 +29,10 @@ class ProviderConfig(BaseModel):
     reasoning_effort: str = ""               # thinking effort, "" = not sent (server default); none / low / medium /
                                              # high / ... OpenAI: `reasoning_effort`; Anthropic: adaptive thinking + effort
     supports_tools: bool = True              # function calling (web search); off = only pasted links are read
+    # how this service takes sound: "" = it doesn't; transcriptions = POST /audio/transcriptions (Whisper and the like);
+    # chat = `input_audio` in /chat/completions (models that listen). OpenAI dialect only
+    audio_api: Literal["", "transcriptions", "chat"] = ""
+    audio_max_seconds: int = 600             # longer sound is sent in pieces of at most this length
     extra_headers: dict[str, str] = Field(default_factory=dict)
     extra_body: dict = Field(default_factory=dict)  # extra JSON fields merged into each request
 
@@ -42,11 +46,8 @@ class RoutingConfig(BaseModel):
 
 
 class TranscriptionConfig(BaseModel):
-    mode: Literal["disabled", "openai", "local"] = "disabled"
-    # openai mode: any server exposing POST {base_url}/audio/transcriptions (OpenAI, faster-whisper-server, LocalAI, ...)
-    base_url: str = ""
-    api_key: str = ""
-    model: str = "whisper-1"
+    mode: Literal["disabled", "provider", "local"] = "disabled"
+    provider: str = ""   # provider mode: name of an AI service with `audio_api` set
     language: str = ""   # "" = auto detect, e.g. "zh"
     # local mode: faster-whisper (pip install faster-whisper)
     local_model: str = "small"
@@ -66,6 +67,8 @@ class WebConfig(BaseModel):
     max_page_chars: int = 4000
     tool_rounds: int = 3                  # max search / read steps per reply
     tools_when_interjecting: bool = False
+    video_links: bool = True              # links to videos (YouTube, ...) are watched, with yt-dlp
+    video_max_minutes: int = 10           # longer links: only title and description; longer uploads: not listened to
     allow_private_hosts: bool = False     # allow reading localhost / LAN addresses (unsafe on public servers)
     # headless browser (Playwright) for pages that need JavaScript: off / fallback (when plain reading fails) / always
     browser_mode: Literal["off", "fallback", "always"] = "fallback"
@@ -120,7 +123,22 @@ class McpServerConfig(BaseModel):
     cwd: str = ""                          # stdio: working folder; "" = the program folder
     url: str = ""                          # http / sse
     headers: dict[str, str] = Field(default_factory=dict)   # http / sse, e.g. Authorization
+    oauth: bool = False                    # http / sse: the owner signs in in the browser (tokens: mcp_tokens.json)
+    oauth_client_id: str = ""              # "" = register automatically (GitHub and Google don't allow that)
+    oauth_client_secret: str = ""
+    oauth_scope: str = ""                  # permissions to ask for, space separated; "" = chosen by `access`
+    oauth_id: str = ""                     # which saved sign-in belongs to this server; set when signing in
+    access: Literal["read_write", "read_only"] = "read_write"   # read_only = only tools that change nothing
     allowed_tools: list[str] = Field(default_factory=list)  # only these tools are offered; empty = all
+    # whose messages may make a character use this server: all = anyone, allow = only allowed_users (none listed =
+    # nobody), block = any person. With allow and block, blocked_users never may, even if they are also allowed.
+    user_mode: Literal["all", "allow", "block"] = "all"
+    allowed_users: list[int] = Field(default_factory=list)  # Discord user ids
+    blocked_users: list[int] = Field(default_factory=list)
+
+    def listed_twice(self) -> list[int]:
+        """People on both lists (they stay blocked)."""
+        return [u for u in self.allowed_users if u in self.blocked_users]
     timeout: float = 60.0                  # seconds one tool call may take
 
 
@@ -241,6 +259,9 @@ class AppConfig(BaseModel):
     transcription: TranscriptionConfig = Field(default_factory=TranscriptionConfig)
     web: WebConfig = Field(default_factory=WebConfig)
     mcp_servers: list[McpServerConfig] = Field(default_factory=list)
+    # port of the page the browser returns to after an MCP sign-in; services have http://localhost:<port>/callback
+    # registered, so it only changes when the owner says so
+    mcp_callback_port: int = Field(default=47813, ge=1024, le=65535)
     personas: list[PersonaConfig] = Field(default_factory=lambda: [PersonaConfig()])
     behavior: BehaviorConfig = Field(default_factory=BehaviorConfig)
     interject: InterjectConfig = Field(default_factory=InterjectConfig)
@@ -259,6 +280,12 @@ class AppConfig(BaseModel):
             if p.name == name:
                 return p
         return None
+
+    def audio_provider(self) -> ProviderConfig | None:
+        """The AI service that turns sound into text, if one is chosen and set up for it."""
+        t = self.transcription
+        p = self.provider(t.provider) if t.mode == "provider" else None
+        return p if p and p.type == "openai" and p.audio_api else None
 
     def provider_for(self, role: str, persona: PersonaConfig | None = None) -> ProviderConfig:
         """role: chat / vision / memory / interject.
@@ -313,7 +340,19 @@ def _migrate(data: dict) -> dict:
     * single-bot format: discord.token + active_persona -> token on that persona
     * an unedited old default memory prompt -> the current default
     * the old error reply that hard-coded 大肥魚 -> the {name} template
+    * speech recognition with its own server settings -> an AI service like the others
     """
+    speech = data.get("transcription") or {}
+    if speech.get("mode") == "openai":
+        providers = data.get("providers") or []
+        data["providers"] = providers
+        name, i = "語音辨識", 2
+        while any(p.get("name") == name for p in providers):
+            name, i = f"語音辨識-{i}", i + 1
+        providers.append({"name": name, "type": "openai", "base_url": speech.get("base_url") or "",
+                          "api_key": speech.get("api_key") or "", "model": speech.get("model") or "whisper-1",
+                          "supports_vision": False, "supports_tools": False, "audio_api": "transcriptions"})
+        speech["mode"], speech["provider"] = "provider", name
     # ignored users used to be set per character; now they apply to every character
     moved = [u for p in data.get("personas") or [] for u in (p.pop("ignored_users", None) or [])]
     if moved:

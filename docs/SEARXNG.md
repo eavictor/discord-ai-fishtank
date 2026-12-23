@@ -1,5 +1,7 @@
 # 架設 SearXNG（Docker Compose）
 
+[← 回到 README](../README.md)
+
 角色的 `web_search` 會先用自架的 [SearXNG](https://docs.searxng.org/)。這份用 Docker Compose 把 SearXNG 架在家裡或內網的一台機器上，讓 bot 用 JSON 格式查詢。用飛牛OS（fnOS）的話，看 [SEARXNG_FNOS.md](SEARXNG_FNOS.md)，用的是同一份 compose。
 
 這份 compose 會在第一次啟動時自動寫好 SearXNG 的設定檔（已經打開 bot 需要的 JSON 格式），所以只要貼上、改兩個值、啟動就好，不用再進去改檔案。
@@ -199,3 +201,7 @@ docker compose up -d
 
 - SearXNG 官方 Docker 安裝文件：<https://docs.searxng.org/admin/installation-docker.html>
 - SearXNG 官方設定說明：<https://docs.searxng.org/admin/settings/>
+
+---
+
+[← 回到 README](../README.md)

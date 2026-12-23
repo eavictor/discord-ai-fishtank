@@ -1,5 +1,7 @@
 # 在飛牛OS（fnOS）上架設 SearXNG
 
+[← 回到 README](../README.md)
+
 用飛牛OS 內建 Docker 應用的 Compose 功能架 SearXNG，給 bot 的 `web_search` 用。不是飛牛OS 的話，看 [SEARXNG.md](SEARXNG.md)。
 
 這份 compose 會在第一次啟動時自動寫好 SearXNG 的設定檔（已經打開 bot 需要的 JSON 格式），全程只要在飛牛的介面裡貼上、改兩個值、啟動就好，不用再進去改檔案。
@@ -148,3 +150,7 @@ SearXNG 架在 NAS 上算內網位址，bot 預設不讀內網網址。但這裡
 
 - SearXNG 官方 Docker 安裝文件：<https://docs.searxng.org/admin/installation-docker.html>
 - SearXNG 官方設定說明：<https://docs.searxng.org/admin/settings/>
+
+---
+
+[← 回到 README](../README.md)

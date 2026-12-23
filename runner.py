@@ -13,13 +13,17 @@ from PySide6.QtCore import QObject, Signal
 from bot import FishtankBot, Hub, run_bot
 from config import AppConfig
 from llm import LLMPool
-from store import Store
+from store import Store, explain_db_error
 
 log = logging.getLogger(__name__)
+
+PREVIOUS_LOOP_WAIT = 60   # seconds a new loop waits for the last one to finish closing its connections
 
 
 class BotRunner(QObject):
     status_changed = Signal(str, str)   # persona id, "starting" / "running" / "stopped" / "error: ..."
+
+    mcp_problems = Signal(object)       # {MCP server name: why the running characters can't use it}, when that changes
 
     def __init__(self):
         super().__init__()
@@ -31,6 +35,8 @@ class BotRunner(QObject):
         self._futures: dict[str, concurrent.futures.Future] = {}
         self.tokens: dict[str, str] = {}                         # token each running bot was started with
         self._stopping = False                                   # the loop is shutting down
+        self._lock = threading.Lock()                            # start / last-one-stopped must not overlap
+        self._new_cfg: AppConfig | None = None                   # settings saved before the hub existed
 
     # ---- state ------------------------------------------------------------
     @property
@@ -41,43 +47,85 @@ class BotRunner(QObject):
         return set(self.bots)
 
     # ---- loop management ---------------------------------------------------
-    def _ensure_loop(self, cfg: AppConfig) -> None:
-        if self.is_running and self._stopping:
-            self.thread.join(15)   # the last character just stopped: let that loop finish before a new one
-        if self.is_running:
+    def _ensure_loop(self, cfg: AppConfig, starting: list[str]) -> None:
+        """Start the bots' thread if needed. Never waits: opening the database (a server may take long to answer,
+        or fail) and letting a previous loop finish both happen in the new thread. Call with self._lock held."""
+        if self.is_running and not self._stopping:
             return
+        previous = self.thread if self.is_running else None
         self._stopping = False
-        ready = threading.Event()
-        loop = asyncio.new_event_loop()
+        loop = self.loop = asyncio.new_event_loop()
+        self.hub, self.db_url = None, cfg.memory.db_url
 
         def run():
             asyncio.set_event_loop(loop)
-            store, llms = Store(cfg.memory.db_url), LLMPool()
-            self.hub = Hub(cfg.model_copy(deep=True), store, llms)
-            self.db_url = cfg.memory.db_url
-            self.loop = loop
-            loop.call_soon(self.hub.start)
-            ready.set()
+            # from this thread, so the window handles it after the click that started us, not in the middle of it
+            for pid in starting:
+                self.status_changed.emit(pid, "starting")
+            if previous:
+                previous.join(PREVIOUS_LOOP_WAIT)
+            try:
+                store = Store(cfg.memory.db_url)
+            except Exception as e:  # noqa: BLE001 - e.g. the database server can't be reached
+                log.error("打不開資料庫，角色沒有啟動: %s", e)
+                self._give_up(loop, f"error: 打不開資料庫：{explain_db_error(e).splitlines()[0]}")
+                return
+            llms = LLMPool()
+            hub = Hub(cfg.model_copy(deep=True), store, llms)
+            hub.on_mcp_problems = self.mcp_problems.emit
+            with self._lock:
+                if self.loop is loop:
+                    self.hub = hub
+                    if self._new_cfg is not None:   # saved while the database was being opened
+                        loop.call_soon(hub.apply_config, self._new_cfg)
+                self._new_cfg = None
+            loop.call_soon(hub.start)
             try:
                 loop.run_forever()
             finally:
                 try:
-                    loop.run_until_complete(self.hub.close())
+                    loop.run_until_complete(hub.close())
                     loop.run_until_complete(llms.close())
                     pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
                     for t in pending:
                         t.cancel()
                     if pending:
-                        loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                        loop.run_until_complete(asyncio.wait(pending, timeout=10))   # never hang on one of them
                 finally:
                     store.close()
+                    self.mcp_problems.emit({})
+                    self._forget_loop(loop)
                     loop.close()
-                    self.loop = self.hub = self.db_url = None
                     log.info("所有角色都已停止")
 
         self.thread = threading.Thread(target=run, daemon=True, name="discord-bots")
         self.thread.start()
-        ready.wait()
+
+    def _forget_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        with self._lock:
+            if self.loop is loop:   # not when a new one has been started meanwhile
+                self.loop = self.hub = self.db_url = None
+
+    def _give_up(self, loop: asyncio.AbstractEventLoop, status: str) -> None:
+        """The loop could not start: report it for every character that was waiting for it."""
+        with self._lock:
+            failed = list(self.bots)
+            self.bots.clear()
+            self.tokens.clear()
+            self._futures.clear()
+            self._new_cfg = None
+            self._stopping = True   # this thread is about to end
+        self._forget_loop(loop)
+        # let the queued starts end quietly instead of being destroyed half-way
+        waiting = asyncio.all_tasks(loop)
+        loop.call_soon(loop.stop)
+        loop.run_forever()
+        for t in asyncio.all_tasks(loop) | waiting:
+            t.cancel()
+        loop.run_until_complete(asyncio.sleep(0))
+        loop.close()
+        for pid in failed:
+            self.status_changed.emit(pid, status)
 
     # ---- control -----------------------------------------------------------
     def start(self, cfg: AppConfig, persona_ids: list[str]) -> None:
@@ -95,26 +143,35 @@ class BotRunner(QObject):
             todo.append(p)
         if not todo:
             return
-        self._ensure_loop(cfg)
         snapshot = cfg.model_copy(deep=True)
-        for p in todo:
-            self.bots[p.id] = None
-            self.tokens[p.id] = p.discord_token
-            self._futures[p.id] = asyncio.run_coroutine_threadsafe(
-                self._run(snapshot, snapshot.persona_by_id(p.id)), self.loop)
+        with self._lock:
+            self._ensure_loop(cfg, [p.id for p in todo])
+            for p in todo:
+                self.bots[p.id] = None
+                self.tokens[p.id] = p.discord_token
+                self._futures[p.id] = asyncio.run_coroutine_threadsafe(
+                    self._run(snapshot.persona_by_id(p.id), self.loop), self.loop)
 
-    async def _run(self, cfg: AppConfig, persona) -> None:
+    async def _run(self, persona, loop: asyncio.AbstractEventLoop) -> None:
+        if self.loop is not loop or self.hub is None:   # the database could not be opened (_give_up)
+            return
         bot = FishtankBot(self.hub.cfg, persona, self.hub, self._emit)
         self.bots[persona.id] = bot
         try:
             await run_bot(bot, persona.discord_token)
         finally:
-            self.bots.pop(persona.id, None)
-            self.tokens.pop(persona.id, None)
-            self._futures.pop(persona.id, None)
-            if not self.bots and self.loop:
+            self._ended(persona.id, loop)
+
+    def _ended(self, persona_id: str, loop: asyncio.AbstractEventLoop) -> None:
+        with self._lock:
+            if self.loop is not loop:
+                return
+            self.bots.pop(persona_id, None)
+            self.tokens.pop(persona_id, None)
+            self._futures.pop(persona_id, None)
+            if not self.bots:
                 self._stopping = True
-                self.loop.stop()   # nothing left running: shut the loop down
+                loop.stop()   # nothing left running: shut the loop down
 
     def _emit(self, persona_id: str, status: str) -> None:
         self.status_changed.emit(persona_id, status)
@@ -126,7 +183,21 @@ class BotRunner(QObject):
         if bot is not None:
             asyncio.run_coroutine_threadsafe(bot.close(), self.loop)
         elif persona_id in self._futures:
-            self._futures[persona_id].cancel()
+            self._stop_requested(persona_id)
+
+    def _stop_requested(self, persona_id: str) -> None:
+        """Stop a character that is still waiting for the loop to start."""
+        loop, fut = self.loop, self._futures[persona_id]
+
+        def stop():
+            bot = self.bots.get(persona_id)
+            if bot is not None:
+                asyncio.ensure_future(bot.close())
+            elif self._futures.get(persona_id) is fut:
+                fut.cancel()
+                self._ended(persona_id, loop)
+                self.status_changed.emit(persona_id, "stopped")
+        loop.call_soon_threadsafe(stop)
 
     def stop_all(self, wait: float = 0) -> None:
         for pid in list(self.bots):
@@ -135,8 +206,17 @@ class BotRunner(QObject):
             self.thread.join(wait)
 
     def apply_config(self, cfg: AppConfig) -> None:
-        if self.loop and self.hub:
-            self.loop.call_soon_threadsafe(self.hub.apply_config, cfg.model_copy(deep=True))
+        with self._lock:
+            if self.loop and self.hub:
+                self.loop.call_soon_threadsafe(self.hub.apply_config, cfg.model_copy(deep=True))
+            elif self.is_running:
+                self._new_cfg = cfg.model_copy(deep=True)
+
+    def retry_mcp(self, names: set[str]) -> None:
+        """Connect to these MCP servers again now instead of at the next scheduled try."""
+        with self._lock:
+            if self.loop and self.hub:
+                self.loop.call_soon_threadsafe(self.hub.mcp.retry, names)
 
     def submit(self, coro_factory: Callable[[Hub], Awaitable[Any]]) -> concurrent.futures.Future | None:
         """Run a coroutine on the bots' loop; returns a concurrent Future, or None when nothing is running."""
