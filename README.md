@@ -11,7 +11,7 @@
 - **很多角色、不搶話**：每則訊息只由一個角色回，也不會被重複分析。
 - **角色鎖定**：不會學別人的口頭禪，不會越聊越像。
 - **共用記憶**：記得每個人的喜好、近況和約定，而且分得清楚是跟哪個角色說的。
-- **看得懂圖片、影片、YouTube 等影片連結、GIF、語音和伺服器表情**，也會用表情按反應。
+- **看得懂圖片、影片、YouTube 和 Bilibili 等影片連結、GIF、語音和伺服器表情**，也會用表情按反應。
 - **會上網、會用工具**：搜尋、讀網頁，還能用 MCP 接 Notion、GitHub、Google、Microsoft 365。
 - **雲端或本機模型都能用**：OpenAI 相容和 Anthropic 相容服務；本機對話模型建議用 [Basalt-RTX-Spark-Scripts](https://github.com/eavictor/Basalt-RTX-Spark-Scripts)，[TensorFold-RTX-Spark-Scripts](https://github.com/eavictor/TensorFold-RTX-Spark-Scripts) 當備用。
 - **語音辨識可以用另一個模型**：把語音訊息、音訊檔、影片的聲音轉成文字；本機建議用 [Qwen-ASR-Server](https://github.com/eavictor/Qwen-ASR-Server)。

@@ -6,6 +6,7 @@ Everything here blocks (yt-dlp is not async): run it on a worker thread.
 """
 from __future__ import annotations
 
+import http.client
 import logging
 import re
 import socket
@@ -14,7 +15,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import tempfiles
 from websearch import _ip_blocked
@@ -31,6 +32,70 @@ AUDIO_FORMAT = "ba[abr<=80][protocol^=http]/ba[protocol^=http]/ba/b[height<=480]
 # "this page simply has no video" (a text-only post, an article): not worth telling anyone
 _NO_VIDEO_RE = re.compile(r"\bno (?:video|media|downloadable|playable)|unsupported url|no suitable extractor"
                           r"|does not (?:have|contain) (?:a|any) video", re.I)
+
+
+# Bilibili's own short links; most say nothing about the video until they are opened
+_BILI_SHORT = ("b23.tv", "bili2233.cn", "bili22.cn", "bili33.cn", "bili23.cn", "b22.top")
+_BILI_VIDEO_RE = re.compile(r"/(BV[0-9A-Za-z]{10}|av\d+)(?![0-9A-Za-z])", re.I)
+_YOUTUBE_ID_RE = re.compile(r"[\w-]{11}(?![\w-])", re.A)
+
+
+def _on(host: str, *sites: str) -> bool:
+    return any(host == s or host.endswith("." + s) for s in sites)
+
+
+def clean_url(url: str) -> str:
+    """The plain address of one video: YouTube and Bilibili links come in many shapes and with playlist, position,
+    sharing and tracking parameters, none of which change what is watched. Other addresses are returned as they are.
+    Bilibili's ?p= stays: it says which part of a video in several parts."""
+    try:
+        parts = urlparse(url)
+        host, query = (parts.hostname or "").lower(), parse_qs(parts.query)
+    except ValueError:
+        return url
+    if _on(host, "youtube.com", "youtu.be", "youtube-nocookie.com"):
+        steps = parts.path.strip("/").split("/")
+        if host.endswith("youtu.be"):
+            found = steps[0]
+        elif steps[0] in ("shorts", "live", "embed", "v") and len(steps) > 1:
+            found = steps[1]
+        else:
+            found = query.get("v", [""])[0]
+        m = _YOUTUBE_ID_RE.match(found)
+        if m and m[0] != "videoseries":   # /embed/videoseries?list=... is a playlist
+            return f"https://www.youtube.com/watch?v={m[0]}"
+    elif _on(host, "bilibili.com", *_BILI_SHORT):
+        m = _BILI_VIDEO_RE.search(parts.path) or _BILI_VIDEO_RE.match("/" + query.get("bvid", [""])[0])
+        if m:
+            part = query.get("p", [""])[0]
+            video = m[1] if m[1].lower().startswith("av") else "BV" + m[1][2:]
+            return f"https://www.bilibili.com/video/{video}" + (
+                f"?p={int(part)}" if part.isascii() and part.isdigit() and int(part) > 1 else "")
+        if _on(host, "bilibili.com") and parts.path.startswith("/bangumi/play/"):
+            return f"https://www.bilibili.com{parts.path}"
+    return url
+
+
+def _open_short(url: str) -> str:
+    """Blocking. Where a Bilibili short link leads. Only these sites are asked, and only Bilibili is accepted."""
+    for _ in range(3):
+        parts = urlparse(url)
+        if not _on((parts.hostname or "").lower(), *_BILI_SHORT):
+            break
+        line = http.client.HTTPSConnection(parts.hostname, timeout=10)
+        try:
+            line.request("GET", (parts.path or "/") + (f"?{parts.query}" if parts.query else ""),
+                         headers={"User-Agent": "Mozilla/5.0"})
+            to = line.getresponse().getheader("Location")
+        finally:
+            line.close()
+        if not to:
+            break
+        to = urljoin(url, to)
+        if not _on((urlparse(to).hostname or "").lower(), "bilibili.com", *_BILI_SHORT):
+            break
+        url = clean_url(to)
+    return url
 
 
 class VideoProblem(Exception):
@@ -74,7 +139,7 @@ def _reason(e: Exception) -> str:
     text = re.sub(r"\x1b\[[0-9;]*m", "", str(e)).strip()
     text = re.sub(r"^ERROR:\s*", "", text)
     text = re.sub(r"^\[[^\]]+\]\s*(?:[\w-]+:\s*)?", "", text)
-    text = re.split(r"\s+(?:Use --|See\s+https?:)", text.split("\n")[0])[0]   # advice for the command line
+    text = re.split(r"\s+(?:Use --|See\s+https?:|You might want to)", text.split("\n")[0])[0]   # advice for the command line
     return text[:200] or type(e).__name__
 
 
@@ -114,7 +179,15 @@ class VideoLinks:
     def fetch(self, url: str, want_video: bool, want_sound: bool, max_seconds: float) -> LinkedVideo | None:
         """The video behind a link, or None when there is no single video there (channel, playlist, text post).
         Raises VideoProblem when there is one that can't be watched."""
-        if self._stop.is_set() or not self.knows(url):
+        if self._stop.is_set():
+            return None
+        url = clean_url(url)
+        if _on((urlparse(url).hostname or "").lower(), *_BILI_SHORT):
+            try:
+                url = _open_short(url)
+            except (OSError, http.client.HTTPException, ValueError) as e:
+                raise VideoProblem(f"短網址打不開（{type(e).__name__}）") from e
+        if not self.knows(url):
             return None
         import yt_dlp
         with tempfile.TemporaryDirectory(prefix="video_", dir=tempfiles.folder(), ignore_cleanup_errors=True) as folder:

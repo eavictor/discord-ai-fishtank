@@ -33,7 +33,7 @@ from media import (SoundTooLong, Transcriber, download, is_audio, is_image, is_v
                    prepare_image, prepare_video, video_media_type)
 from store import LIMIT_UNIT_NAMES, LIMIT_UNITS, AsyncStore, MessageRow, Store
 from mcp_tools import McpManager
-from video_links import VideoLinks, VideoProblem
+from video_links import VideoLinks, VideoProblem, clean_url
 from websearch import WebTools, extract_urls
 
 log = logging.getLogger(__name__)
@@ -47,7 +47,7 @@ StatusCallback = Callable[[str, str], None]   # (persona_id, "starting" | "runni
 
 SOUND_MAX_CHARS = 8000   # of a video's speech given to the model (about half an hour of talking in Chinese)
 # their pages say nothing the video's own title and description don't: not read again once the video was found
-VIDEO_SITES = ("youtube.com", "youtu.be", "bilibili.com", "b23.tv", "tiktok.com", "twitch.tv", "vimeo.com",
+VIDEO_SITES = ("youtube.com", "youtu.be", "bilibili.com", "b23.tv", "bili2233.cn", "tiktok.com", "twitch.tv", "vimeo.com",
                "dailymotion.com", "nicovideo.jp")
 
 MCP_NOTICE = "-# ⚠ 目前無法使用的 MCP："   # small print at the end of a reply
@@ -472,6 +472,7 @@ class Hub:
         """(text, video part) of a video link, ("", None) when it isn't one. Shared by everyone who asks."""
         if not (self.cfg.web.enabled and self.cfg.web.video_links):
             return "", None
+        url = clean_url(url)   # the same video pasted in another shape isn't fetched again
         key = (url, self.cfg.behavior.video_frames, self.cfg.web.video_max_minutes, self.transcriber)
         task = self._linked.get(key)
         if task is None:

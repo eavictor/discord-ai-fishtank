@@ -262,7 +262,7 @@ web:
   brave_api_key: ""           # Brave Search API key，留空 = 不用
   browser_mode: fallback      # 一般讀不到網頁時才用無頭瀏覽器
   browser_channel: chrome
-  video_links: true           # 看使用者貼的影片連結（YouTube 等，用 yt-dlp）
+  video_links: true           # 看使用者貼的影片連結（YouTube、Bilibili 等，用 yt-dlp）
   video_max_minutes: 10       # 更長的影片連結只看標題和說明；更長的上傳影片、錄音不送去辨識語音
 
 # 語音辨識：聽語音訊息、音訊檔、影片的聲音
