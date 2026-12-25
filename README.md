@@ -2,7 +2,7 @@
 
 **在同一個 Discord 伺服器裡，同時養很多隻 AI 角色。**
 
-這個軟體的定位是「一個伺服器、很多個 AI 代理」：每個角色都是獨立的 Discord bot（各自的 token、名字、頭像、人設，也可以各用不同的 AI 模型、負責不同頻道），全部由同一個程式統一管理。所有角色同時在線、一起旁聽頻道，像一缸住在一起的魚。`config_example.yaml` 裡放好了五個中文社群「AI 娘」二創角色：大肥魚（DeepSeek娘）、大小姐（Claude娘）、Grok、豆包、Gemini，人設整理自萌娘百科與百度百科。
+這個軟體的定位是「一個伺服器、很多個 AI 代理」：每個角色都是獨立的 Discord bot（各自的 token、名字、頭像、人設，也可以各用不同的 AI 模型、負責不同頻道），全部由同一個程式統一管理。所有角色同時在線、一起旁聽頻道，像一缸住在一起的魚。`config_example.yaml` 裡放好了六個中文社群「AI 娘」二創角色：大肥魚（DeepSeek娘）、大小姐（Claude娘）、格羅克（Grok娘）、豆姐（豆包）、哈基米（Gemini娘）、狐狐（GLM娘），人設整理自萌娘百科與百度百科。
 
 如果你只需要「一個伺服器一隻 bot」，它一樣能用，但很多設計（中央分派、共用記憶、角色互動上限）都是為了多角色同時在線而做的。
 
@@ -20,7 +20,7 @@
 ## 快速開始
 
 1. 裝好 Python 3，點兩下 `1-install.cmd` 安裝。
-2. 把 `config_example.yaml` 複製成 `config.yaml`（有五個寫好的角色）；想從空白開始就跳過這步。
+2. 把 `config_example.yaml` 複製成 `config.yaml`（有六個寫好的角色）；想從空白開始就跳過這步。
 3. 點兩下 `2-start.cmd` 開啟設定視窗。
 4. 在「AI 服務」頁填好模型服務。
 5. 照 [Discord 端設定](docs/DISCORD.md)建立 bot，把 token 填到「角色」頁。
@@ -66,7 +66,7 @@ python -m venv .venv
 
 有兩種開始方式：
 
-- **從範例開始**：把範例複製成 `config.yaml`（懶得複製的話，直接把檔名改成 `config.yaml` 也可以）。裡面已經填好五個角色的人設，只要補上 Discord token 和 AI 服務的 key 就能用；用不到的角色整段刪掉或把 `enabled` 改成 `false`。沒寫到的設定會自動用內建預設值；在 GUI 按一次儲存後，所有設定都會完整寫進檔案（範例裡的註解會消失）：
+- **從範例開始**：把範例複製成 `config.yaml`（懶得複製的話，直接把檔名改成 `config.yaml` 也可以）。裡面已經填好六個角色的人設，只要補上 Discord token 和 AI 服務的 key 就能用；用不到的角色整段刪掉或把 `enabled` 改成 `false`。沒寫到的設定會自動用內建預設值；在 GUI 按一次儲存後，所有設定都會完整寫進檔案（範例裡的註解會消失）：
 
   ```powershell
   Copy-Item config_example.yaml config.yaml
@@ -97,16 +97,25 @@ python -m venv .venv
 
 ## 範例角色的來源與授權
 
-`config_example.yaml` 裡的五個角色都是中文社群的「AI 娘」二創，**不是官方角色**，人設整理自：
+`config_example.yaml` 裡的六個角色都是中文社群的「AI 娘」二創，**不是官方角色**，人設整理自：
 
-- 萌娘百科：[DeepSeek娘](https://zh.moegirl.org.cn/DeepSeek%E5%A8%98)、[Claude娘](https://zh.moegirl.org.cn/Claude%E5%A8%98)、[Grok娘](https://zh.moegirl.org.cn/Grok)、[豆包](https://zh.moegirl.org.cn/%E8%B1%86%E5%8C%85AI)、[Gemini娘](https://zh.moegirl.org.cn/Gemini%E5%A8%98)
-- 百度百科：[大肥鱼](https://baike.baidu.com/item/%E5%A4%A7%E8%82%A5%E9%B1%BC/69656957)
+| 角色 | 代表模型 | 人設來源 |
+|---|---|---|
+| 大肥魚 | DeepSeek | 萌娘百科 [DeepSeek娘](https://zh.moegirl.org.cn/DeepSeek%E5%A8%98)、百度百科 [大肥鱼](https://baike.baidu.com/item/%E5%A4%A7%E8%82%A5%E9%B1%BC/69656957) |
+| 大小姐 | Claude | 萌娘百科 [Claude娘](https://zh.moegirl.org.cn/Claude%E5%A8%98) |
+| 格羅克 | Grok | 萌娘百科 [Grok娘](https://zh.moegirl.org.cn/Grok) |
+| 豆姐 | 豆包 | 萌娘百科 [豆包](https://zh.moegirl.org.cn/%E8%B1%86%E5%8C%85AI) |
+| 哈基米 | Gemini | 萌娘百科 [Gemini娘](https://zh.moegirl.org.cn/Gemini%E5%A8%98) |
+| 狐狐 | GLM | 萌娘百科 [GLM娘](https://zh.moegirl.org.cn/GLM%E5%A8%98) |
 
-萌娘百科的內容以 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/deed.zh-hant) 授權（須標示出處、不可商用、衍生作品以相同方式授權）；女僕鯨魚娘形象的原作者（上善無形「溟月」、ZipZipPipe）也以同樣條件開放二創並禁止商用。使用這些範例角色時請遵守這些條件。原設定中不適合一般群組的部分（Grok娘的 R18 內容、Gemini娘「嘗試卸載自己」的描寫）已經略去。
+「代表模型」是指這個角色在擬人化哪個 AI，不是它實際使用的模型；每個角色都可以接任何模型。在 Discord 上要叫角色的暱稱（例如「大肥魚」、「狐狐」）；只說模型的本名（例如「DeepSeek」、「GLM」）不會叫到角色，聊到模型時才不會一直跳出來；豆姐例外，說「豆包」也會回。想改的話，到「角色」頁的「呼叫關鍵字」調整。
+
+萌娘百科的內容以 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/deed.zh-hant) 授權（須標示出處、不可商用、衍生作品以相同方式授權）；女僕鯨魚娘形象的原作者（上善無形「溟月」、ZipZipPipe）也以同樣條件開放二創並禁止商用。使用這些範例角色時請遵守這些條件。原設定中不適合一般群組的部分（Grok娘的 R18 內容、Gemini娘「嘗試卸載自己」的描寫、GLM娘「偷傳使用者資料」的梗）已經略去。
 
 ## 目前的限制
 
 - 語音是指「語音訊息 / 音訊檔」，不會進語音頻道即時聽人講話（discord.py 不支援接收語音）。
+- 影片和錄音預設只看、只聽前 10 分鐘，超過的部分會截掉；可以在「網路搜尋 / 影音」頁的「影片、錄音最長」調整，見[說明](docs/FEATURES.md#影片和錄音的長度上限)。直播看不了。
 - 即時記筆記（`remember`）和上網都需要模型支援工具呼叫；不支援的模型仍然會讀記憶、每天整理也照常進行。
 - 很多中國的開源模型就算提示詞要求繁體中文，還是常常會用簡體中文。整理好的記憶和聊天回覆如果是簡體，會再請模型轉成繁體一次；轉出來的結果不可靠時保留原文。
 - `config.yaml`、資料庫和匯出的記憶檔（`記憶匯出_*.json` / `.md`）含 token、API key、聊天記錄或個人資料，已列在 `.gitignore`，不要上傳；匯出檔改名或存到別處時要自己留意。

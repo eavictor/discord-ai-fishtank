@@ -29,8 +29,8 @@ import discord
 import emojis
 from config import AppConfig, PersonaConfig
 from llm import LLMPool, has_tool_markup, image_part, strip_think, strip_tool_markup, text_part, video_part
-from media import (SoundTooLong, Transcriber, download, is_audio, is_image, is_video, numbered_sheet, prepare_animated,
-                   prepare_image, prepare_video, video_media_type)
+from media import (ONLY_FIRST, Transcriber, download, first_part, is_audio, is_image, is_video, media_length,
+                   numbered_sheet, prepare_animated, prepare_image, prepare_video, video_media_type)
 from store import LIMIT_UNIT_NAMES, LIMIT_UNITS, AsyncStore, MessageRow, Store
 from mcp_tools import McpManager
 from video_links import VideoLinks, VideoProblem, clean_url
@@ -104,6 +104,20 @@ def _moving(media_type: str, b64: str, name: str, shots: list, sheet: tuple | No
     part = video_part(media_type, b64, name, frames, image_part(*sheet) if sheet else None, kind, note)
     part["still"] = image_part(shots[0][1], shots[0][2]) if shots else None
     return part
+
+
+# the transcript in a stored message, and how many minutes it covers when the recording was longer
+_TRANSCRIPT_RE = re.compile(r" ?\[語音轉文字: .*\]", re.S)
+_FIRST_MINUTES_RE = re.compile(ONLY_FIRST + r" (\d+) 分鐘")
+
+
+def heard_enough(content: str, minutes: int) -> bool:
+    """Does the stored message have its transcript already, as much of it as `minutes` allows now?"""
+    if not (m := _TRANSCRIPT_RE.search(content)):
+        return False
+    if "超過你能聽的長度上限" in m[0]:   # written by an earlier version, which skipped long recordings
+        return False
+    return all(int(n) >= minutes for n in _FIRST_MINUTES_RE.findall(m[0]))
 
 
 class _Bounded(OrderedDict):
@@ -347,7 +361,7 @@ class Hub:
 
     # ---- media (once per message) ---------------------------------------------
     def media(self, message: discord.Message, want_images: bool = True) -> asyncio.Task:
-        key = (message.id, want_images)
+        key = (message.id, want_images, self.cfg.web.video_max_minutes)   # another limit: look at it again
         task = self._media.get(key)
         if task is None:
             task = self.spawn(self._process_media(message, want_images))
@@ -359,18 +373,13 @@ class Hub:
         images: list[dict] = []
         transcripts: list[str] = []
         bc = self.cfg.behavior
-        row = await self.db.get_message(message.id)
-        already = bool(row and "[語音轉文字" in row.content)
+        row, limit = await self.db.get_message(message.id), self.cfg.web.video_max_minutes
+        already = bool(row and heard_enough(row.content, limit))
         for a in message.attachments:
             try:
                 if is_audio(a.filename, a.content_type):
                     if self.transcriber.enabled and not already:
-                        limit = self.cfg.web.video_max_minutes
-                        try:
-                            text = await self.transcriber.transcribe(await a.read(), limit * 60)
-                        except SoundTooLong:
-                            log.info("🎧 錄音 %s 超過 %d 分鐘，不聽", a.filename, limit)
-                            text = f"（這段錄音超過你能聽的長度上限 {limit} 分鐘，沒有聽，不知道內容）"
+                        text = await self.transcriber.transcribe(await a.read(), limit * 60)
                         if text:
                             transcripts.append(text)
                 elif want_images and is_image(a.filename, a.content_type) and len(images) < bc.max_images:
@@ -406,8 +415,9 @@ class Hub:
                     log.debug("無法解析圖片 %s: %s", url, e)
         if transcripts:
             row = await self.db.get_message(message.id)
-            if row and "[語音轉文字" not in row.content:
-                await self.db.update_content(message.id, f"{row.content} [語音轉文字: {' / '.join(transcripts)}]")
+            if row and not heard_enough(row.content, limit):
+                await self.db.update_content(message.id, f"{_TRANSCRIPT_RE.sub('', row.content)} "
+                                                         f"[語音轉文字: {' / '.join(transcripts)}]")
         return images
 
     async def _video(self, a: discord.Attachment) -> dict:
@@ -419,9 +429,20 @@ class Hub:
                 log.info("影片 %s 有 %.1f MB，超過上限 %d MB，不讀", name, a.size / 1048576, bc.max_video_mb)
             return video_part("", "", name)   # no data, no frames: the model is told it can't see it
         raw = await a.read()
-        part, sound = await asyncio.gather(self._watch(raw, name, video_media_type(name, a.content_type)),
-                                           self._hear(raw, name))
-        part["sound"] = sound
+        limit, kind, note = self.cfg.web.video_max_minutes, video_media_type(name, a.content_type), ""
+        try:
+            length = await asyncio.to_thread(media_length, raw)
+            if length > limit * 60 + 1:
+                raw = await asyncio.to_thread(first_part, raw, limit * 60)
+                kind = "video/mp4"
+                note = (f"[系統提醒] 影片「{name}」長 {int(length) // 60}:{int(length) % 60:02d}，超過你能看的長度上限，"
+                        f"所以你只看了前 {limit} 分鐘；後面的沒有看，不知道內容，不要猜。"
+                        f"回覆時要順便告訴對方你只看了前 {limit} 分鐘。")
+                log.info("影片 %s 太長，只看前 %d 分鐘", name, limit)
+        except Exception as e:  # noqa: BLE001 - PyAV can't read it: some models still can
+            log.info("影片 %s 沒辦法檢查或截短: %s", name, e)
+        part, sound = await asyncio.gather(self._watch(raw, name, kind), self._hear(raw, name))
+        part["sound"] = "\n".join(filter(None, (note, sound)))
         return part
 
     async def _watch(self, raw: bytes, name: str, media_type: str) -> dict:
@@ -430,7 +451,7 @@ class Hub:
         # decoding and base64 of a video take seconds of CPU: done on the video threads, never on the event loop
         b64, shots, sheet, err, _ = await asyncio.get_running_loop().run_in_executor(
             self._video_pool, prepare_video, raw, bc.video_frames, min(bc.image_max_side, 1024), False,
-            len(raw) <= bc.max_video_mb * 1024 * 1024)
+            bc.max_video_mb * 1024 * 1024)
         if err:
             log.warning("影片 %s 截圖失敗（只有能直接看影片的模型看得到）: %s", name, err)
         return _moving(media_type, b64, name, shots, sheet, "影片")
@@ -443,10 +464,6 @@ class Hub:
         log.info("🎧 開始聽影片 %s 的聲音…", name)
         try:
             text = await self.transcriber.transcribe(raw, limit * 60)
-        except SoundTooLong:
-            log.info("🎧 影片 %s 的聲音超過 %d 分鐘，不聽", name, limit)
-            return (f"[系統提醒] 影片「{name}」超過你能聽的長度上限 {limit} 分鐘，所以你沒有聽聲音，不知道裡面說了什麼；"
-                    f"回覆時一定要告訴對方你最長只能聽 {limit} 分鐘的影片，不要猜說了什麼。")
         except Exception as e:  # noqa: BLE001 - the picture is still worth answering
             log.warning("影片 %s 的聲音辨識失敗: %s", name, e)
             return f"[影片「{name}」的聲音沒有辨識成功，你不知道裡面說了什麼；被問到就老實說聽不到，不要猜。]"

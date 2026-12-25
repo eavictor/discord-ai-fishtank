@@ -126,11 +126,11 @@ def numbered_sheet(raws: list[bytes], cell: int = 160) -> tuple[str, str]:
 
 
 def prepare_video(raw: bytes, count: int, max_side: int = 1024,
-                  gif: bool = False, whole: bool = True) -> tuple[str, list, tuple | None, str, str]:
-    """Blocking (run it off the event loop): (base64 of the whole video, or "" without `whole`; frames, contact
-    sheet, error or "", note for the model or ""). `gif`: a GIF clip (Tenor / Giphy): the sheet is labelled in tenths of a second,
-    and a clip shorter than `count` seconds is sent slowed down, like prepare_animated does."""
-    b64 = base64.b64encode(raw).decode() if whole else ""
+                  gif: bool = False, max_bytes: float = float("inf")) -> tuple[str, list, tuple | None, str, str]:
+    """Blocking (run it off the event loop): (base64 of the whole video, or "" when it is over `max_bytes`; frames,
+    contact sheet, error or "", note for the model or ""). `gif`: a GIF clip (Tenor / Giphy): the sheet is labelled in
+    tenths of a second, and a clip shorter than `count` seconds is sent slowed down, like prepare_animated does."""
+    b64 = base64.b64encode(raw).decode() if raw and len(raw) <= max_bytes else ""
     try:
         frames = video_frames(raw, count, max_side)
         sheet = contact_sheet(frames, clock=_seconds if gif else _clock) if len(frames) > 1 else None
@@ -143,6 +143,54 @@ def prepare_video(raw: bytes, count: int, max_side: int = 1024,
         except Exception as e:  # noqa: BLE001 - the clip as it is still works
             log.info("GIF 放慢失敗，照原速送: %s", e)
     return b64, frames, sheet, "", note
+
+
+def media_length(raw: bytes) -> float:
+    """Blocking. How many seconds an audio or video file says it lasts; 0 when it doesn't say."""
+    import av  # type: ignore
+    with av.open(io.BytesIO(raw)) as box:
+        lengths = [float(s.duration * s.time_base) for s in (*box.streams.video, *box.streams.audio)
+                   if s.duration and s.time_base]
+        return max(lengths, default=(box.duration or 0) / 1_000_000)
+
+
+def first_part(raw: bytes, seconds: float) -> bytes:
+    """Blocking. The first `seconds` of an audio or video file, not re-encoded: an MP4 when there is a picture. The
+    end of `raw` may be missing (a download that was stopped). Raises when it can't be cut."""
+    import av  # type: ignore
+
+    def cut(sound: bool) -> bytes:
+        buf = io.BytesIO()
+        with av.open(io.BytesIO(raw)) as box:
+            picture = box.streams.video[:1]
+            streams = [*picture, *(box.streams.audio[:1] if sound or not picture else ())]
+            with av.open(buf, "w", format="mp4" if picture else "matroska") as out:
+                to = {s.index: out.add_stream_from_template(s) for s in streams}
+                done: set[int] = set()
+                got = 0
+                try:
+                    for packet in box.demux(streams):
+                        at = packet.dts if packet.dts is not None else packet.pts
+                        if at is None or packet.stream.index in done:
+                            continue
+                        if float(at * packet.time_base) >= seconds:
+                            done.add(packet.stream.index)
+                            if len(done) == len(streams):
+                                break
+                            continue
+                        packet.stream = to[packet.stream.index]
+                        out.mux(packet)
+                        got += 1
+                except (av.error.InvalidDataError, av.error.EOFError):   # where the download was stopped
+                    pass
+                if not got:
+                    raise ValueError("沒有可以用的內容")
+        return buf.getvalue()
+
+    try:
+        return cut(True)
+    except Exception:  # noqa: BLE001 - e.g. a sound format MP4 can't hold; it is listened to separately anyway
+        return cut(False)
 
 
 def video_frames(raw: bytes, count: int, max_side: int = 1024) -> list[tuple[float, str, str]]:
@@ -321,38 +369,28 @@ async def download(url: str, session: aiohttp.ClientSession) -> bytes | None:
 
 SOUND_RATE = 16000   # what speech models work with; mono, 16 bit
 MAX_SOUND_SECONDS = 3600   # the rest of a longer recording is not listened to
+ONLY_FIRST = "只聽了前"   # said, with the minutes, when a recording was longer than allowed
 SILENT_RMS = 12      # quieter than this all the way through (of 32767): nothing to hear
 
 
-class SoundTooLong(Exception):
-    """The recording is longer than the owner allows; it was not listened to."""
-
-
-def sound_track(raw: bytes, max_seconds: float = 0) -> bytes:
-    """Blocking. The sound of an audio or video file as 16 kHz mono 16-bit samples; b"" when it has no sound track
-    or only silence. Raises SoundTooLong when it lasts longer than `max_seconds` (0 = no limit). Needs PyAV."""
+def sound_track(raw: bytes, max_seconds: float = 0) -> tuple[bytes, bool]:
+    """Blocking. (the sound of an audio or video file as 16 kHz mono 16-bit samples, b"" when it has no sound track or
+    only silence; whether there was more than `max_seconds` of it, which is left out). 0 = no limit. Needs PyAV."""
     import av  # type: ignore
-    most = max_seconds + 1 if max_seconds > 0 else 0   # a file "10 minutes long" is often a moment more
+    most = min(max_seconds, MAX_SOUND_SECONDS) if max_seconds > 0 else MAX_SOUND_SECONDS
+    enough = int((most + 1) * SOUND_RATE) * 2   # a file "10 minutes long" is often a moment more
     out = bytearray()
     with av.open(io.BytesIO(raw)) as box:
         if not box.streams.audio:
-            return b""
-        track = box.streams.audio[0]
-        length = float(track.duration * track.time_base) if track.duration and track.time_base else \
-            (box.duration or 0) / 1_000_000
-        if most and length > most:
-            raise SoundTooLong
+            return b"", False
         shaper = av.AudioResampler(format="s16", layout="mono", rate=SOUND_RATE)
 
         def take(frames) -> None:
             for f in frames:
                 out.extend(bytes(f.planes[0])[: f.samples * 2])
 
-        for packet in box.demux(track):
-            if most and len(out) > most * SOUND_RATE * 2:   # the file didn't say, or said it wrong
-                raise SoundTooLong
-            if len(out) >= MAX_SOUND_SECONDS * SOUND_RATE * 2:
-                log.info("聲音超過 %d 分鐘，只聽前面的部分", MAX_SOUND_SECONDS // 60)
+        for packet in box.demux(box.streams.audio[0]):
+            if len(out) > enough:
                 break
             try:
                 for frame in packet.decode():
@@ -360,8 +398,9 @@ def sound_track(raw: bytes, max_seconds: float = 0) -> bytes:
             except av.error.InvalidDataError:   # a damaged bit in the middle: the rest still counts
                 continue
         take(shaper.resample(None))
-    pcm = bytes(out)
-    return pcm if _loudness(pcm) >= SILENT_RMS else b""
+    more = len(out) > enough
+    pcm = bytes(out[:int(most * SOUND_RATE) * 2] if more else out)
+    return pcm if _loudness(pcm) >= SILENT_RMS else b"", more
 
 
 def _loudness(pcm: bytes) -> int:
@@ -412,11 +451,11 @@ class Transcriber:
 
     async def transcribe(self, data: bytes, max_seconds: float = 0) -> str:
         """The words in an audio or video file; "" when there is no sound or nothing was recognised.
-        Raises SoundTooLong, without sending anything, when it lasts longer than `max_seconds` (0 = no limit).
+        Only the first `max_seconds` are listened to (0 = no limit); the text ends with a remark when there was more.
         Recordings sent in several pieces get the start time in front of each."""
         if not self.enabled:
             return ""
-        pcm = await asyncio.to_thread(sound_track, data, max_seconds)
+        pcm, more = await asyncio.to_thread(sound_track, data, max_seconds)
         if not pcm:
             return ""
         limit = self.provider.audio_max_seconds if self.cfg.mode == "provider" else 0
@@ -440,6 +479,8 @@ class Transcriber:
                 break
             if text:
                 out.append(f"（{_clock(start)}）{text}" if len(pieces) > 1 else text)
+        if out and more:
+            out.append(f"（{ONLY_FIRST} {round(len(pcm) / (SOUND_RATE * 2) / 60)} 分鐘，後面的沒有聽，不知道內容）")
         return "\n".join(out)
 
     def _api(self) -> openai.AsyncOpenAI:

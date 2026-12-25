@@ -427,7 +427,7 @@ class MainWindow(QMainWindow):
                             (self._build_routing_tab(), "模型分配 / 語音"),
                             (self._build_persona_tab(), "角色"),
                             (self._build_behavior_tab(), "行為 / 插話"),
-                            (self._build_web_tab(), "網路搜尋"),
+                            (self._build_web_tab(), "網路搜尋 / 影音"),
                             (self._build_mcp_tab(), "MCP"),
                             (self._build_memory_tab(), "記憶資料庫"),
                             (self._build_user_memory_tab(), "使用者限制 / 記憶")):
@@ -1233,6 +1233,8 @@ class MainWindow(QMainWindow):
         arow.addWidget(self.p_audio_max, 1)
         arow.addWidget(self.p_audio_test)
         form.addRow("每段最長", arow)
+        self.p_audio_hint = hint("這是把聲音切成幾段送，不是影片長度上限。要改最長能看幾分鐘，到「網路搜尋 / 影音」頁的「影片、錄音最長」。")
+        form.addRow("", self.p_audio_hint)
         self.p_layout = form
         self.p_audio_row = arow
         self.p_tools = QCheckBox("支援工具呼叫 / function calling（上網搜尋需要）")
@@ -1308,6 +1310,7 @@ class MainWindow(QMainWindow):
         self.p_audio.blockSignals(False)
         self.p_audio_max.setValue(p.audio_max_seconds)
         self.p_layout.setRowVisible(self.p_audio_row, bool(p.audio_api))
+        self.p_layout.setRowVisible(self.p_audio_hint, bool(p.audio_api))
         self.p_tools.setChecked(p.supports_tools)
         self.p_headers.setPlainText(yaml.safe_dump(p.extra_headers, allow_unicode=True) if p.extra_headers else "")
         self.p_body.setPlainText(yaml.safe_dump(p.extra_body, allow_unicode=True) if p.extra_body else "")
@@ -1342,6 +1345,7 @@ class MainWindow(QMainWindow):
     def _on_provider_audio(self) -> None:
         api = self.p_audio.currentData()
         self.p_layout.setRowVisible(self.p_audio_row, bool(api))
+        self.p_layout.setRowVisible(self.p_audio_hint, bool(api))
         if 0 <= self._prov_idx < len(self._providers):
             self._providers[self._prov_idx] = self._providers[self._prov_idx].model_copy(update={"audio_api": api})
             self._refresh_routing()
@@ -1492,7 +1496,7 @@ class MainWindow(QMainWindow):
         t = QGroupBox("語音辨識（語音訊息、音訊檔、影片的聲音）")
         tf = self.t_form = QFormLayout(t)
         tf.addRow(hint("這裡的設定會套用到所有角色，不用每個角色分別設定。\n"
-                       "超過「網路搜尋」頁「影片、錄音最長」的聲音不會送去辨識。"))
+                       "超過「網路搜尋 / 影音」頁「影片、錄音最長」的部分不會送去辨識。"))
         self.t_mode = QComboBox()
         self.t_mode.addItem("停用", "disabled")
         self.t_mode.addItem("用「AI 服務」頁的服務", "provider")
@@ -1595,6 +1599,10 @@ class MainWindow(QMainWindow):
         self.a_name = QLineEdit()
         self.a_name.textEdited.connect(self._on_persona_name_edited)
         form.addRow("角色名稱", self.a_name)
+        self.a_based_on = QLineEdit()
+        self.a_based_on.setPlaceholderText("例如 DeepSeek；沒有就留空")
+        self.a_based_on.setToolTip("這個角色原本代表哪個 AI 模型。只是給你看的備註，不影響回覆，也不會改變它用的對話模型。")
+        form.addRow("代表模型", self.a_based_on)
         self.a_enabled = QCheckBox("啟用（「啟動所有已啟用的角色」與 --headless 會啟動它）")
         form.addRow("", self.a_enabled)
         self.a_client_id = QLineEdit()
@@ -1679,6 +1687,7 @@ class MainWindow(QMainWindow):
         return PersonaConfig(
             id=pid,
             name=self.a_name.text().strip() or "未命名",
+            based_on=self.a_based_on.text().strip(),
             enabled=self.a_enabled.isChecked(),
             discord_token=self.a_token.text().strip(),
             client_id=self.a_client_id.text().strip(),
@@ -1698,6 +1707,7 @@ class MainWindow(QMainWindow):
         self.a_form.setEnabled(p is not None)
         p = p or PersonaConfig(name="", system_prompt="")
         self.a_name.setText(p.name)
+        self.a_based_on.setText(p.based_on)
         self.a_enabled.setChecked(p.enabled)
         self.a_token.setText(p.discord_token)
         self.a_client_id.setText(p.client_id)
@@ -1923,9 +1933,9 @@ class MainWindow(QMainWindow):
                                 "不登入任何帳號，要登入才能看的影片看不到。")
         f2.addRow("", self.w_video)
         self.w_video_min = spin(1, 60, 5, " 分鐘")
-        self.w_video_min.setToolTip("影片連結比這個長時，不下載，只看標題和說明。\n"
-                                    "直接上傳的影片、語音訊息、音訊檔比這個長時，不送去辨識語音（上傳的影片還是會看畫面）。")
+        self.w_video_min.setToolTip("影片連結、上傳的影片、語音訊息、音訊檔都適用。比這個長時，只看（聽）前面這麼多分鐘，後面的不送。")
         f2.addRow("影片、錄音最長", self.w_video_min)
+        f2.addRow("", hint("超過的部分會截掉，只送前面這段給模型。按「儲存設定」後馬上套用，不用重新啟動。"))
         self.w_page_chars = spin(500, 50000, 500, " 字")
         f2.addRow("每個網頁最多取多少字", self.w_page_chars)
         self.w_timeout = dspin(3, 120, 1, 0, " 秒")

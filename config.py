@@ -68,7 +68,7 @@ class WebConfig(BaseModel):
     tool_rounds: int = 3                  # max search / read steps per reply
     tools_when_interjecting: bool = False
     video_links: bool = True              # links to videos (YouTube, ...) are watched, with yt-dlp
-    video_max_minutes: int = 10           # longer links: only title and description; longer uploads: not listened to
+    video_max_minutes: int = 10           # of longer videos and recordings only this much is used
     allow_private_hosts: bool = False     # allow reading localhost / LAN addresses (unsafe on public servers)
     # headless browser (Playwright) for pages that need JavaScript: off / fallback (when plain reading fails) / always
     browser_mode: Literal["off", "fallback", "always"] = "fallback"
@@ -85,6 +85,7 @@ class PersonaConfig(BaseModel):
     """One character = one Discord bot account."""
     id: str = Field(default_factory=new_persona_id)   # stable key for memories; survives renaming
     name: str = "新角色"
+    based_on: str = ""                         # the AI model it personifies, e.g. DeepSeek; a note for the owner only
     enabled: bool = True                       # started by "start all" / headless mode
     discord_token: str = ""
     client_id: str = ""                        # Application ID from the Developer Portal; needed for the invite link
@@ -335,12 +336,19 @@ _OLD_DEFAULT_COMPRESS_PROMPTS = {
 _OLD_DEFAULT_ERROR_REPLIES = {"（大肥魚腦袋打結了…等等再試試，噗嚕）"}
 
 
+# the example characters, for settings files made before characters had `based_on`
+_EXAMPLE_MODELS = {"大肥魚": "DeepSeek", "大小姐": "Claude", "Grok": "Grok", "格羅克": "Grok", "豆包": "豆包",
+                   "豆姐": "豆包", "Gemini": "Gemini", "哈基米": "Gemini", "GLM": "GLM",
+                   "狐狐": "GLM"}
+
+
 def _migrate(data: dict) -> dict:
     """Upgrade older settings files.
     * single-bot format: discord.token + active_persona -> token on that persona
     * an unedited old default memory prompt -> the current default
     * the old error reply that hard-coded 大肥魚 -> the {name} template
     * speech recognition with its own server settings -> an AI service like the others
+    * the example characters get the name of the model they stand for
     """
     speech = data.get("transcription") or {}
     if speech.get("mode") == "openai":
@@ -353,6 +361,9 @@ def _migrate(data: dict) -> dict:
                           "api_key": speech.get("api_key") or "", "model": speech.get("model") or "whisper-1",
                           "supports_vision": False, "supports_tools": False, "audio_api": "transcriptions"})
         speech["mode"], speech["provider"] = "provider", name
+    for p in data.get("personas") or []:
+        if "based_on" not in p and p.get("name") in _EXAMPLE_MODELS:
+            p["based_on"] = _EXAMPLE_MODELS[p["name"]]
     # ignored users used to be set per character; now they apply to every character
     moved = [u for p in data.get("personas") or [] for u in (p.pop("ignored_users", None) or [])]
     if moved:

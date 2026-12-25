@@ -6,6 +6,7 @@ Everything here blocks (yt-dlp is not async): run it on a worker thread.
 """
 from __future__ import annotations
 
+import copy
 import http.client
 import logging
 import re
@@ -18,6 +19,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urljoin, urlparse
 
 import tempfiles
+from media import first_part
 from websearch import _ip_blocked
 
 log = logging.getLogger(__name__)
@@ -112,7 +114,19 @@ class LinkedVideo:
     file_name: str = ""
     video: bytes = b""     # b"" = not downloaded
     sound: bytes = b""     # any container with an audio track; may be the same file as `video`
-    note: str = ""         # why it was not downloaded
+    note: str = ""         # why it was not downloaded, or that only the beginning was
+
+
+def _minutes(seconds: float) -> str:
+    return f"{seconds / 60:.0f} 分鐘"
+
+
+class _Enough(Exception):
+    """Enough of a long video has been downloaded."""
+
+
+def _clock(seconds: float) -> str:
+    return f"{int(seconds) // 60}:{int(seconds) % 60:02d}"
 
 
 class _Log:
@@ -192,10 +206,18 @@ class VideoLinks:
         import yt_dlp
         with tempfile.TemporaryDirectory(prefix="video_", dir=tempfiles.folder(), ignore_cleanup_errors=True) as folder:
             deadline = time.monotonic() + TIME_LIMIT
+            keep = 0.0   # seconds wanted of a video that is longer than allowed; 0 = all of it
 
             def watch(d: dict) -> None:
                 if self._stop.is_set():
                     raise yt_dlp.utils.DownloadCancelled("程式正在關閉")
+                if keep:   # a long video: its beginning is in the first part of the file
+                    f = d.get("info_dict") or {}
+                    size = (d.get("total_bytes") or f.get("filesize") or d.get("total_bytes_estimate")
+                            or f.get("filesize_approx") or (f.get("tbr") or 1000) * 125 * out.seconds)
+                    # the rate varies: some more than its share
+                    if (d.get("downloaded_bytes") or 0) >= min(size * keep / out.seconds * 1.5 + 3_000_000, MAX_DOWNLOAD):
+                        raise _Enough
                 if time.monotonic() > deadline:
                     raise yt_dlp.utils.DownloadCancelled("下載太久")
                 if (d.get("downloaded_bytes") or 0) > MAX_DOWNLOAD:
@@ -226,15 +248,15 @@ class VideoLinks:
                                       description=(info.get("description") or "").strip()[:DESCRIPTION_CHARS])
                     if info.get("live_status") in ("is_live", "is_upcoming") or info.get("is_live"):
                         out.note = "這是直播，你看不了，所以不知道內容；回覆時要告訴對方你不能看直播，不要猜內容"
-                    elif out.seconds > max_seconds:
-                        limit = f"{max_seconds / 60:.0f} 分鐘"
-                        out.note = (f"這部影片超過你能看的長度上限 {limit}，所以你沒有看，不知道內容；"
-                                    f"回覆時一定要告訴對方影片太長、你最長只能看 {limit} 的影片，不要猜內容")
                     if out.note or not (want_video or want_sound):
                         return out
                     picked = info.get("requested_formats") or info.get("requested_downloads") or [info]
                     if not all(_public(f["url"]) for f in picked if f.get("url")):
                         raise VideoProblem("不允許讀取本機或內部網路的網址")
+                    if out.seconds > max_seconds + 1:
+                        keep = max_seconds
+                        self._first_part(ydl, info, Path(folder), out, want_video, want_sound, keep)
+                        return out
                     done = ydl.process_ie_result(info, download=True)
             except yt_dlp.utils.DownloadCancelled as e:
                 raise VideoProblem(str(e)) from e
@@ -254,3 +276,32 @@ class VideoLinks:
             if not (out.video or out.sound):
                 raise VideoProblem("下載不到檔案")
             return out
+
+    def _first_part(self, ydl, info: dict, folder: Path, out: LinkedVideo, want_video: bool, want_sound: bool,
+                    seconds: float) -> None:
+        """Only the beginning of a long video: each download is stopped when there is enough of it (see `watch`),
+        then cut to length."""
+        ydl.params["nopart"] = True
+        for wanted, formats, kind in ((want_video, VIDEO_FORMAT, "video"), (want_sound, AUDIO_FORMAT, "sound")):
+            if not wanted:
+                continue
+            place = folder / kind
+            place.mkdir()
+            ydl.params["paths"] = {"home": str(place)}
+            ydl.format_selector = ydl.build_format_selector(formats)
+            try:
+                ydl.process_ie_result(copy.deepcopy(info), download=True)
+            except _Enough:
+                pass
+            files = sorted((f for f in place.iterdir() if f.is_file() and f.suffix != ".ytdl"),
+                           key=lambda f: f.stat().st_size)
+            if not files:
+                raise VideoProblem("下載不到檔案")
+            try:
+                data = first_part(files[-1].read_bytes(), seconds)
+            except Exception as e:  # noqa: BLE001 - PyAV: the beginning alone can't be read
+                raise VideoProblem(f"影片太長（{_clock(out.seconds)}），也沒辦法只看前面的部分") from e
+            setattr(out, kind, data)
+        out.file_name = "video.mp4"
+        out.note = (f"這部影片長 {_clock(out.seconds)}，超過你能看的長度上限，所以你只看了前 {_minutes(seconds)}；"
+                    f"後面的沒有看，不知道內容，不要猜。回覆時要順便告訴對方你只看了前 {_minutes(seconds)}")
