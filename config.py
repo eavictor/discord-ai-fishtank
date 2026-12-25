@@ -341,7 +341,7 @@ _OLD_DEFAULT_ERROR_REPLIES = {"（大肥魚腦袋打結了…等等再試試，�
 _EXAMPLE_MODELS = {"大肥魚": "DeepSeek", "大小姐": "Claude", "Grok": "Grok", "格羅克": "Grok", "豆包": "豆包",
                    "豆姐": "豆包", "Gemini": "Gemini", "哈基米": "Gemini", "GLM": "GLM",
                    "狐狐": "GLM", "嘎啦嘛": "GLM", "貓貓": "Gemini", "Kimi": "Kimi", "月月": "Kimi", "小咪": "Kimi",
-                   "ChatGPT": "ChatGPT", "小白龍": "ChatGPT"}
+                   "ChatGPT": "ChatGPT", "小白龍": "ChatGPT", "大肥龍": "ChatGPT"}
 
 
 def _migrate(data: dict) -> dict:

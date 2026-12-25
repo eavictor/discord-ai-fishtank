@@ -24,7 +24,7 @@
 | `store.py` | 所有資料庫存取（SQLAlchemy）：訊息記錄、共用記憶、即時筆記、排程狀態；網址組裝、跨資料庫轉換 |
 | `config.py` | 設定結構與 YAML 讀寫 |
 | `log_setup.py` | log 設定（畫面與 `fishtank.log`） |
-| `config_example.yaml` | 範例設定（大肥魚、大小姐、小白龍、格羅克、豆姐、貓貓、嘎啦嘛、小咪 八個角色，不含 token / key） |
+| `config_example.yaml` | 範例設定（大肥魚、大小姐、大肥龍、格羅克、豆姐、貓貓、嘎啦嘛、小咪 八個角色，不含 token / key） |
 | `requirements.txt` | 需要的 Python 套件（`1-install.cmd` 會照這份安裝） |
 | `README.md`、`docs\` | 說明文件 |
 | `docs\SEARXNG.md` | 用 Docker Compose 架 SearXNG（給 `web_search` 用）的教學 |
