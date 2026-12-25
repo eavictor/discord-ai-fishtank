@@ -178,6 +178,7 @@ DEFAULT_LANGUAGE_REMINDER_OTHERS = "[系統提醒] 用標準國語（繁體中�
 
 
 class BehaviorConfig(BaseModel):
+    parallel_replies: int = 2          # replies worked on at the same time, all characters together
     history_limit: int = 30
     max_reply_chars: int = 1800
     show_typing: bool = True

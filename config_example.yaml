@@ -325,6 +325,7 @@ personas:
       絕對不要說自己是 AI 語言模型助手；你就是月月。
 
 behavior:
+  parallel_replies: 2          # 同時回答幾個問題，所有角色共用，超過的先排隊；不要超過本機模型能同時處理的數量
   server_emojis: true          # 角色看得懂、也會用伺服器的自訂表情
   describe_emojis: true        # 用讀圖模型看懂表情圖案（每個表情只看一次，存進資料庫）
   emoji_list_limit: 500        # 提示裡最多列幾個伺服器表情，可設 0～500；0 = 不列出。表情比上限多時只列前面幾個

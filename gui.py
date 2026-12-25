@@ -633,12 +633,8 @@ class MainWindow(QMainWindow):
         self.d_dm = QCheckBox("回應私訊 (DM)")
         self.d_ignore_bots = QCheckBox("不回應其他 bot（不包含這個程式自己的角色）")
         self.d_mention_reply = QCheckBox("回覆時標記（ping）對方")
-        self.d_char_chat = QCheckBox("角色之間被點名 / 回覆時可以互相對話")
-        for c in (self.d_dm, self.d_ignore_bots, self.d_mention_reply, self.d_char_chat):
+        for c in (self.d_dm, self.d_ignore_bots, self.d_mention_reply):
             form.addRow("", c)
-        self.d_chain = spin(1, 50)
-        form.addRow("角色連續對話上限（則）", self.d_chain)
-        form.addRow(hint("頻道最後連續幾則都是 bot 發言時，角色就不再回應其他角色，避免兩個 bot 無限對聊。"))
         form.addRow(hint(
             "Bot 必須在 Discord Developer Portal → Bot 頁面開啟「MESSAGE CONTENT INTENT」。\n"
             "邀請連結權限至少需要：View Channels、Send Messages、Read Message History、Send Messages in Threads。\n"
@@ -1802,10 +1798,16 @@ class MainWindow(QMainWindow):
     # =================================================== behavior tab ====
     def _build_behavior_tab(self) -> QWidget:
         w = QWidget()
-        lay = QHBoxLayout(w)
+        lay = QHBoxLayout(w)   # three columns that fit the default window without scrolling: keep the texts short
 
         g = QGroupBox("回覆")
         f = QFormLayout(g)
+        self.b_parallel = spin(1, 20, 1, " 個")
+        self.b_parallel.setToolTip("所有角色共用。例如填 2：兩個人同時發問會一起處理，第三個人先排隊。\n"
+                                   "同一個人在同一個頻道連續問同一個角色時，一定照順序一個一個回。\n"
+                                   "不要超過本機模型能同時處理的數量（例如 Basalt 的 --max-running）。")
+        f.addRow("同時回答幾個問題", self.b_parallel)
+        f.addRow("", hint("所有角色共用，超過的先排隊。不要超過本機模型能同時處理的數量。"))
         self.b_history = spin(0, 200)
         f.addRow("參考最近幾則訊息", self.b_history)
         self.b_max_chars = spin(50, 20000, 100, " 字")
@@ -1815,29 +1817,32 @@ class MainWindow(QMainWindow):
         self.b_think = QCheckBox("移除 <think>…</think> 思考內容")
         f.addRow("", self.b_think)
         self.b_max_images = spin(0, 10)
-        f.addRow("每則最多讀幾張圖", self.b_max_images)
+        self.b_max_images.setSuffix(" 張")
+        self.b_max_images.setToolTip("每則訊息最多讀幾張圖。")
         self.b_img_side = spin(256, 4096, 64, " px")
-        f.addRow("圖片縮放長邊", self.b_img_side)
+        self.b_img_side.setToolTip("圖片長邊超過這個大小就先縮小。")
+        f.addRow("圖片張數／縮放長邊", side_by_side((self.b_max_images, 1), (self.b_img_side, 1)))
         self.b_video_frames = spin(0, 16, 1, " 張")
         self.b_video_frames.setSpecialValueText("不看影片")
         self.b_video_frames.setToolTip("只能看圖的模型會收到平均分布的幾張截圖；能直接看影片的模型收到整段影片。\n"
                                        "GIF 動圖（附件、Tenor / Giphy、GIF 貼圖）也照這個張數看；\n"
                                        "設成「不看影片」時，動圖只看第一格。")
-        f.addRow("影片截圖張數", self.b_video_frames)
         self.b_video_mb = spin(1, 500, 5, " MB")
-        f.addRow("影片大小上限", self.b_video_mb)
+        self.b_video_mb.setToolTip("上傳的影片超過這個大小就不看；影片連結超過時改送截圖。")
+        f.addRow("影片截圖／大小上限", side_by_side((self.b_video_frames, 1), (self.b_video_mb, 1)))
         self.b_emoji = QCheckBox("角色看得懂、也會用伺服器的自訂表情")
         f.addRow("", self.b_emoji)
-        self.b_emoji_desc = QCheckBox("用讀圖模型看懂表情圖案（每個表情只看一次，存進資料庫）")
-        self.b_emoji_desc.setToolTip("用「讀圖」用途的 AI 服務；沒有能讀圖的服務時，角色只看得到表情名字。")
+        self.b_emoji_desc = QCheckBox("用讀圖模型看懂表情圖案")
+        self.b_emoji_desc.setToolTip("每個表情只看一次，存進資料庫。\n用「讀圖」用途的 AI 服務；沒有能讀圖的服務時，角色只看得到表情名字。")
         f.addRow("", self.b_emoji_desc)
         self.b_emoji_limit = spin(0, 500, 10, " 個")
         self.b_emoji_limit.setSpecialValueText("不列出")
+        self.b_emoji_limit.setToolTip("可設 0～500 個，預設 500。0 = 不列出，角色就不知道伺服器有哪些表情。\n"
+                                      "表情比上限多時，照伺服器表情的順序只列前面幾個；\n"
+                                      "數字越大，角色能挑的表情越多，但每次回覆的提示詞也越長。")
         f.addRow("提示裡最多列幾個表情", self.b_emoji_limit)
-        f.addRow("", hint("可設 0～500 個，預設 500。0 = 不列出，角色就不知道伺服器有哪些表情。"
-                          "表情比上限多時，照伺服器表情的順序只列前面幾個；數字越大，角色能挑的表情越多，"
-                          "但每次回覆的提示詞也越長。"))
-        self.b_react = QCheckBox("角色可以對訊息按表情反應（需要「新增反應」權限）")
+        self.b_react = QCheckBox("角色可以對訊息按表情反應")
+        self.b_react.setToolTip("需要「新增反應」權限。")
         f.addRow("", self.b_react)
         self.b_error = QLineEdit()
         self.b_error.setPlaceholderText("留空 = 出錯時不說話；{name} 會換成角色名字；角色頁可以替每個角色另外設定")
@@ -1847,36 +1852,18 @@ class MainWindow(QMainWindow):
         f.addRow("超過呼叫次數時的回覆", self.b_limit_reply)
         self.b_extra = QPlainTextEdit()
         self.b_extra.setPlaceholderText("附加在每次 system prompt 最後的額外規則（所有角色共用）")
+        self.b_extra.setMinimumHeight(60)
         f.addRow("額外指示", self.b_extra)
-        lay.addWidget(g, 1)
+        lay.addWidget(g, 4)
 
-        g3 = QGroupBox("語言")
-        f3 = QFormLayout(g3)
-        self.b_lang_rule = QPlainTextEdit()
-        self.b_lang_rule.setPlaceholderText("留空 = 不加語言規則")
-        f3.addRow("語言規則", self.b_lang_rule)
-        self.b_lang_remind = QPlainTextEdit()
-        self.b_lang_remind.setMaximumHeight(80)
-        self.b_lang_remind.setPlaceholderText("留空 = 不提醒")
-        f3.addRow("回覆使用者前的提醒", self.b_lang_remind)
-        self.b_lang_remind_others = QPlainTextEdit()
-        self.b_lang_remind_others.setMaximumHeight(80)
-        self.b_lang_remind_others.setPlaceholderText("留空 = 不提醒")
-        f3.addRow("插話、回覆角色前的提醒", self.b_lang_remind_others)
-        lang_reset = QPushButton("恢復預設")
-        lang_reset.clicked.connect(self._reset_language)
-        f3.addRow("", lang_reset)
-        f3.addRow(hint("預設：平常一律用標準國語；使用者用其他語言發問時，只有回那一句時用同一種語言，下一句就回到國語。"
-                       "角色之間、插話時都用國語。\n"
-                       "「語言規則」會放進每個角色的 system prompt（「# 語言」段落）。兩個提醒會加在要回覆的那則訊息後面，"
-                       "離模型最近、最有效：回覆使用者時用第一個；插話或回覆其他角色時用第二個。\n"
-                       "其他語系的人可以把這三段裡的「標準國語」換成自己平常要用的語言。"))
-        side = QVBoxLayout()   # 語言 and 插話 share the second column so the page isn't three boxes wide
-        side.addWidget(g3, 1)
-
-        g2 = QGroupBox("沒人找它時的插話")
+        g2 = QGroupBox("角色對話與插話")
         f2 = QFormLayout(g2)
-        self.i_enabled = QCheckBox("啟用插話")
+        self.d_char_chat = QCheckBox("角色之間被點名 / 回覆時可以互相對話")
+        f2.addRow("", self.d_char_chat)
+        self.d_chain = spin(1, 50)
+        f2.addRow("角色連續對話上限（則）", self.d_chain)
+        f2.addRow("", hint("頻道最後連續幾則都是 bot 發言時，角色就不再回應其他角色，避免兩個 bot 無限對聊。"))
+        self.i_enabled = QCheckBox("啟用插話（沒人找它時自己開口）")
         f2.addRow("", self.i_enabled)
         self.i_prob = dspin(0, 1, 0.01, 2)
         f2.addRow("每則訊息插話機率", self.i_prob)
@@ -1893,8 +1880,32 @@ class MainWindow(QMainWindow):
         f2.addRow(hint("被 @、被回覆、私訊時一定會回覆；只提到呼叫關鍵字時，由關鍵字最先出現的那個角色回覆"
                        "（只看真人的訊息，角色之間要 @ 或回覆才會對話）。\n"
                        "插話只會在「多久沒人跟它聊」的時間過後、冷卻結束、而且頻道累積足夠新訊息時，依機率觸發。"))
-        side.addWidget(g2)
-        lay.addLayout(side, 1)
+        lay.addWidget(g2, 4)
+
+        g3 = QGroupBox("語言")
+        f3 = QFormLayout(g3)
+        f3.setRowWrapPolicy(QFormLayout.WrapAllRows)   # labels above the boxes: the texts get the whole column
+        self.b_lang_rule = QPlainTextEdit()
+        self.b_lang_rule.setPlaceholderText("留空 = 不加語言規則")
+        f3.addRow("語言規則", self.b_lang_rule)
+        self.b_lang_remind = QPlainTextEdit()
+        self.b_lang_remind.setMaximumHeight(80)
+        self.b_lang_remind.setPlaceholderText("留空 = 不提醒")
+        f3.addRow("回覆使用者前的提醒", self.b_lang_remind)
+        self.b_lang_remind_others = QPlainTextEdit()
+        self.b_lang_remind_others.setMaximumHeight(80)
+        self.b_lang_remind_others.setPlaceholderText("留空 = 不提醒")
+        f3.addRow("插話、回覆角色前的提醒", self.b_lang_remind_others)
+        lang_reset = QPushButton("恢復預設")
+        lang_reset.clicked.connect(self._reset_language)
+        f3.addRow(lang_reset)
+        self.b_lang_rule.setToolTip("會放進每個角色的 system prompt（「# 語言」段落）。")
+        for box in (self.b_lang_remind, self.b_lang_remind_others):
+            box.setToolTip("加在要回覆的那則訊息後面，離模型最近、最有效：\n"
+                           "回覆使用者時用第一個；插話或回覆其他角色時用第二個。")
+        f3.addRow(hint("預設：平常用標準國語；使用者用其他語言發問時，只有那一句用同一種語言回。\n"
+                       "其他語系的人可以把這三段裡的「標準國語」換成自己的語言。"))
+        lay.addWidget(g3, 4)
         return w
 
     # ======================================================== web tab ====
@@ -2974,6 +2985,7 @@ class MainWindow(QMainWindow):
         self.t_all.setChecked(t.transcribe_all)
 
         b = cfg.behavior
+        self.b_parallel.setValue(b.parallel_replies)
         self.b_history.setValue(b.history_limit)
         self.b_max_chars.setValue(b.max_reply_chars)
         self.b_typing.setChecked(b.show_typing)
@@ -2991,6 +3003,7 @@ class MainWindow(QMainWindow):
         self.b_lang_remind_others.setPlainText(b.language_reminder_others)
         self.b_error.setText(b.error_reply)
         self.b_limit_reply.setText(b.limit_reply)
+        self.b_limit_reply.setCursorPosition(0)   # show its beginning, not its end
         self.b_new_count.setValue(b.new_user_limit_count)
         self.b_new_unit.setCurrentIndex(max(0, self.b_new_unit.findData(b.new_user_limit_unit)))
         self.b_new_scope.setCurrentIndex(max(0, self.b_new_scope.findData(b.new_user_limit_scope)))
@@ -3111,6 +3124,7 @@ class MainWindow(QMainWindow):
                     "browser_wait_ms": self.w_browser_wait.value(),
                 },
                 "behavior": {
+                    "parallel_replies": self.b_parallel.value(),
                     "history_limit": self.b_history.value(),
                     "max_reply_chars": self.b_max_chars.value(),
                     "show_typing": self.b_typing.isChecked(),

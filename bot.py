@@ -131,6 +131,43 @@ class _Bounded(OrderedDict):
             self.popitem(last=False)
 
 
+class ReplySlots:
+    """How many replies are worked on at the same time, shared by all characters; the rest wait in order.
+    `limit` is asked every time, so a changed setting counts right away (call `wake` after raising it)."""
+
+    def __init__(self, limit: Callable[[], int]):
+        self.limit = limit
+        self.busy = 0
+        self.waiting: deque[asyncio.Future] = deque()
+
+    def wake(self) -> None:
+        while self.waiting and self.busy < max(1, self.limit()):
+            turn = self.waiting.popleft()
+            if not turn.done():   # done = its reply was cancelled while waiting
+                self.busy += 1
+                turn.set_result(None)
+
+    async def __aenter__(self) -> None:
+        turn = asyncio.get_running_loop().create_future()
+        self.waiting.append(turn)
+        self.wake()
+        if not turn.done():
+            log.info("已經在處理 %d 個問題，這個先排隊", self.busy)
+        try:
+            await turn
+        except asyncio.CancelledError:
+            if turn.done() and not turn.cancelled():   # got its turn and was cancelled in the same moment
+                self._leave()
+            raise
+
+    async def __aexit__(self, *exc) -> None:
+        self._leave()
+
+    def _leave(self) -> None:
+        self.busy -= 1
+        self.wake()
+
+
 # =============================================================================== Hub ====
 class Hub:
     """Shared by every character running in this app (all on one event loop)."""
@@ -140,6 +177,7 @@ class Hub:
         self.store = store
         self.db = AsyncStore(store)                         # every database call from the loop goes through here
         self.llms = llms
+        self.slots = ReplySlots(lambda: self.cfg.behavior.parallel_replies)
         self.bots: dict[int, FishtankBot] = {}            # discord user id -> bot (once ready)
         self.transcriber = Transcriber(cfg.transcription, cfg.audio_provider())
         self.video_links = VideoLinks()
@@ -208,6 +246,7 @@ class Hub:
         self.mcp.apply(cfg.mcp_servers)
         for b in self.bots.values():
             b.cfg = cfg
+        self.slots.wake()
         log.info("設定已套用")
 
     def spawn(self, coro) -> asyncio.Task:
@@ -765,7 +804,8 @@ class FishtankBot(discord.Client):
         self._persona = persona
         self.hub = hub
         self.on_status = on_status or (lambda *_: None)
-        self.channel_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self.asker_locks: dict[tuple[int, int], asyncio.Lock] = defaultdict(asyncio.Lock)   # (channel, who asks)
+        self.backfill_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.last_engaged: dict[int, float] = {}    # channel -> last time someone talked with this character
         self.backfilled: set[int] = set()
 
@@ -933,18 +973,19 @@ class FishtankBot(discord.Client):
 
     async def _ensure_backfill(self, channel) -> None:
         """On first use of a channel after start-up, pull recent history from Discord."""
-        if channel.id in self.backfilled:
-            return
-        self.backfilled.add(channel.id)
-        limit = self.cfg.behavior.history_limit
-        if await self.db.count_channel(channel.id) >= limit:
-            return
-        try:
-            async for m in channel.history(limit=limit):
-                if m.type in CHAT_TYPES:
-                    await self.hub.log_message(m)
-        except discord.HTTPException as e:
-            log.debug("無法讀取頻道歷史: %s", e)
+        async with self.backfill_locks[channel.id]:   # a second reply waits until the history is complete
+            if channel.id in self.backfilled:
+                return
+            self.backfilled.add(channel.id)
+            limit = self.cfg.behavior.history_limit
+            if await self.db.count_channel(channel.id) >= limit:
+                return
+            try:
+                async for m in channel.history(limit=limit):
+                    if m.type in CHAT_TYPES:
+                        await self.hub.log_message(m)
+            except discord.HTTPException as e:
+                log.debug("無法讀取頻道歷史: %s", e)
 
     async def _memory_block(self, user_ids: list[int]) -> str:
         """Shared memory plus the not-yet-merged notes, which say which character wrote them."""
@@ -1143,7 +1184,8 @@ class FishtankBot(discord.Client):
     # ---- responding --------------------------------------------------------
     async def respond(self, message: discord.Message, interject: bool) -> None:
         """`message` may come from another character's connection; we reply through our own."""
-        async with self.channel_locks[message.channel.id]:
+        # one person's questions are answered in order; different people don't wait for each other
+        async with self.asker_locks[(message.channel.id, message.author.id)], self.hub.slots:
             cfg, persona = self.cfg, self.persona
             channel = target = None
             try:
