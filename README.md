@@ -2,7 +2,7 @@
 
 **在同一個 Discord 伺服器裡，同時養很多隻 AI 角色。**
 
-這個軟體的定位是「一個伺服器、很多個 AI 代理」：每個角色都是獨立的 Discord bot（各自的 token、名字、頭像、人設，也可以各用不同的 AI 模型、負責不同頻道），全部由同一個程式統一管理。所有角色同時在線、一起旁聽頻道，像一缸住在一起的魚。`config_example.yaml` 裡放好了八個中文社群「AI 娘」二創角色：大肥魚（DeepSeek娘）、大小姐（Claude娘）、小白龍（ChatGPT娘）、格羅克（Grok娘）、豆姐（豆包）、貓貓（Gemini娘）、狐狐（GLM娘）、月月（Kimi娘），人設整理自萌娘百科與百度百科。
+這個軟體的定位是「一個伺服器、很多個 AI 代理」：每個角色都是獨立的 Discord bot（各自的 token、名字、頭像、人設，也可以各用不同的 AI 模型、負責不同頻道），全部由同一個程式統一管理。所有角色同時在線、一起旁聽頻道，像一缸住在一起的魚。`config_example.yaml` 裡放好了八個中文社群「AI 娘」二創角色：大肥魚（DeepSeek娘）、大小姐（Claude娘）、小白龍（ChatGPT娘）、格羅克（Grok娘）、豆姐（豆包）、貓貓（Gemini娘）、嘎啦嘛（GLM娘）、小咪（Kimi娘），人設整理自萌娘百科與百度百科。
 
 如果你只需要「一個伺服器一隻 bot」，它一樣能用，但很多設計（中央分派、共用記憶、角色互動上限）都是為了多角色同時在線而做的。
 
@@ -99,18 +99,20 @@ python -m venv .venv
 
 `config_example.yaml` 裡的八個角色都是中文社群的「AI 娘」二創，**不是官方角色**，人設整理自：
 
-| 角色 | 代表模型 | 人設來源 |
-|---|---|---|
-| 大肥魚 | DeepSeek | 萌娘百科 [DeepSeek娘](https://zh.moegirl.org.cn/DeepSeek%E5%A8%98)、百度百科 [大肥鱼](https://baike.baidu.com/item/%E5%A4%A7%E8%82%A5%E9%B1%BC/69656957) |
-| 大小姐 | Claude | 萌娘百科 [Claude娘](https://zh.moegirl.org.cn/Claude%E5%A8%98) |
-| 小白龍 | ChatGPT | 萌娘百科 [ChatGPT娘](https://zh.moegirl.org.cn/ChatGPT%E5%A8%98) |
-| 格羅克 | Grok | 萌娘百科 [Grok娘](https://zh.moegirl.org.cn/Grok) |
-| 豆姐 | 豆包 | 萌娘百科 [豆包](https://zh.moegirl.org.cn/%E8%B1%86%E5%8C%85AI) |
-| 貓貓 | Gemini | 萌娘百科 [Gemini娘](https://zh.moegirl.org.cn/Gemini%E5%A8%98) |
-| 狐狐 | GLM | 萌娘百科 [GLM娘](https://zh.moegirl.org.cn/GLM%E5%A8%98) |
-| 月月 | Kimi | 萌娘百科 [Kimi娘](https://zh.moegirl.org.cn/Kimi%E5%A8%98) |
+| 角色 | 代表模型 | 預設的呼叫關鍵字 | 人設來源 |
+|---|---|---|---|
+| 大肥魚 | DeepSeek | 大肥魚、肥魚、鯨魚娘 | 萌娘百科 [DeepSeek娘](https://zh.moegirl.org.cn/DeepSeek%E5%A8%98)、百度百科 [大肥鱼](https://baike.baidu.com/item/%E5%A4%A7%E8%82%A5%E9%B1%BC/69656957) |
+| 大小姐 | Claude | 大小姐、克勞德 | 萌娘百科 [Claude娘](https://zh.moegirl.org.cn/Claude%E5%A8%98) |
+| 小白龍 | ChatGPT | 小白龍、防禦龍、龍媽、Chappie、チャッピー | 萌娘百科 [ChatGPT娘](https://zh.moegirl.org.cn/ChatGPT%E5%A8%98) |
+| 格羅克 | Grok | 格羅克、千金大小姐 | 萌娘百科 [Grok娘](https://zh.moegirl.org.cn/Grok) |
+| 豆姐 | 豆包 | 豆姐、豆包 | 萌娘百科 [豆包](https://zh.moegirl.org.cn/%E8%B1%86%E5%8C%85AI) |
+| 貓貓 | Gemini | 貓貓、哈基米、北美大豆包、北美豆包、雙子娘 | 萌娘百科 [Gemini娘](https://zh.moegirl.org.cn/Gemini%E5%A8%98) |
+| 嘎啦嘛 | GLM | 嘎啦嘛、狐狐、智譜娘、清言娘、清言、漲價狐 | 萌娘百科 [GLM娘](https://zh.moegirl.org.cn/GLM%E5%A8%98) |
+| 小咪 | Kimi | 小咪、月月 | 萌娘百科 [Kimi娘](https://zh.moegirl.org.cn/Kimi%E5%A8%98) |
 
-「代表模型」是指這個角色在擬人化哪個 AI，不是它實際使用的模型；每個角色都可以接任何模型。在 Discord 上要叫角色的暱稱（例如「大肥魚」、「狐狐」）；只說模型的本名（例如「DeepSeek」、「GLM」）不會叫到角色，聊到模型時才不會一直跳出來；豆姐例外，說「豆包」也會回。想改的話，到「角色」頁的「呼叫關鍵字」調整。
+訊息裡出現任何一個呼叫關鍵字，那個角色就會回（英文不分大小寫）；直接 @ 角色或回覆它的訊息也會回。
+
+「代表模型」是指這個角色在擬人化哪個 AI，不是它實際使用的模型；每個角色都可以接任何模型。在 Discord 上要叫角色的暱稱（例如「大肥魚」、「嘎啦嘛」）；只說模型的本名（例如「DeepSeek」、「GLM」）不會叫到角色，聊到模型時才不會一直跳出來；豆姐例外，說「豆包」也會回。想改的話，到「角色」頁的「呼叫關鍵字」調整。
 
 萌娘百科的內容以 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/deed.zh-hant) 授權（須標示出處、不可商用、衍生作品以相同方式授權）；女僕鯨魚娘形象的原作者（上善無形「溟月」、ZipZipPipe）也以同樣條件開放二創並禁止商用。使用這些範例角色時請遵守這些條件。原設定中不適合一般群組的部分（Grok娘的 R18 內容、Gemini娘「嘗試卸載自己」的描寫、GLM娘「偷傳使用者資料」的梗）已經略去。
 
