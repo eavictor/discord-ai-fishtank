@@ -2,7 +2,7 @@
 
 **在同一個 Discord 伺服器裡，同時養很多隻 AI 角色。**
 
-這個軟體的定位是「一個伺服器、很多個 AI 代理」：每個角色都是獨立的 Discord bot（各自的 token、名字、頭像、人設，也可以各用不同的 AI 模型、負責不同頻道），全部由同一個程式統一管理。所有角色同時在線、一起旁聽頻道，像一缸住在一起的魚。`config_example.yaml` 裡放好了七個中文社群「AI 娘」二創角色：大肥魚（DeepSeek娘）、大小姐（Claude娘）、格羅克（Grok娘）、豆姐（豆包）、貓貓（Gemini娘）、狐狐（GLM娘）、月月（Kimi娘），人設整理自萌娘百科與百度百科。
+這個軟體的定位是「一個伺服器、很多個 AI 代理」：每個角色都是獨立的 Discord bot（各自的 token、名字、頭像、人設，也可以各用不同的 AI 模型、負責不同頻道），全部由同一個程式統一管理。所有角色同時在線、一起旁聽頻道，像一缸住在一起的魚。`config_example.yaml` 裡放好了八個中文社群「AI 娘」二創角色：大肥魚（DeepSeek娘）、大小姐（Claude娘）、小白龍（ChatGPT娘）、格羅克（Grok娘）、豆姐（豆包）、貓貓（Gemini娘）、狐狐（GLM娘）、月月（Kimi娘），人設整理自萌娘百科與百度百科。
 
 如果你只需要「一個伺服器一隻 bot」，它一樣能用，但很多設計（中央分派、共用記憶、角色互動上限）都是為了多角色同時在線而做的。
 
@@ -20,7 +20,7 @@
 ## 快速開始
 
 1. 裝好 Python 3，點兩下 `1-install.cmd` 安裝。
-2. 把 `config_example.yaml` 複製成 `config.yaml`（有七個寫好的角色）；想從空白開始就跳過這步。
+2. 把 `config_example.yaml` 複製成 `config.yaml`（有八個寫好的角色）；想從空白開始就跳過這步。
 3. 點兩下 `2-start.cmd` 開啟設定視窗。
 4. 在「AI 服務」頁填好模型服務。
 5. 照 [Discord 端設定](docs/DISCORD.md)建立 bot，把 token 填到「角色」頁。
@@ -66,7 +66,7 @@ python -m venv .venv
 
 有兩種開始方式：
 
-- **從範例開始**：把範例複製成 `config.yaml`（懶得複製的話，直接把檔名改成 `config.yaml` 也可以）。裡面已經填好七個角色的人設，只要補上 Discord token 和 AI 服務的 key 就能用；用不到的角色整段刪掉或把 `enabled` 改成 `false`。沒寫到的設定會自動用內建預設值；在 GUI 按一次儲存後，所有設定都會完整寫進檔案（範例裡的註解會消失）：
+- **從範例開始**：把範例複製成 `config.yaml`（懶得複製的話，直接把檔名改成 `config.yaml` 也可以）。裡面已經填好八個角色的人設，只要補上 Discord token 和 AI 服務的 key 就能用；用不到的角色整段刪掉或把 `enabled` 改成 `false`。沒寫到的設定會自動用內建預設值；在 GUI 按一次儲存後，所有設定都會完整寫進檔案（範例裡的註解會消失）：
 
   ```powershell
   Copy-Item config_example.yaml config.yaml
@@ -97,12 +97,13 @@ python -m venv .venv
 
 ## 範例角色的來源與授權
 
-`config_example.yaml` 裡的七個角色都是中文社群的「AI 娘」二創，**不是官方角色**，人設整理自：
+`config_example.yaml` 裡的八個角色都是中文社群的「AI 娘」二創，**不是官方角色**，人設整理自：
 
 | 角色 | 代表模型 | 人設來源 |
 |---|---|---|
 | 大肥魚 | DeepSeek | 萌娘百科 [DeepSeek娘](https://zh.moegirl.org.cn/DeepSeek%E5%A8%98)、百度百科 [大肥鱼](https://baike.baidu.com/item/%E5%A4%A7%E8%82%A5%E9%B1%BC/69656957) |
 | 大小姐 | Claude | 萌娘百科 [Claude娘](https://zh.moegirl.org.cn/Claude%E5%A8%98) |
+| 小白龍 | ChatGPT | 萌娘百科 [ChatGPT娘](https://zh.moegirl.org.cn/ChatGPT%E5%A8%98) |
 | 格羅克 | Grok | 萌娘百科 [Grok娘](https://zh.moegirl.org.cn/Grok) |
 | 豆姐 | 豆包 | 萌娘百科 [豆包](https://zh.moegirl.org.cn/%E8%B1%86%E5%8C%85AI) |
 | 貓貓 | Gemini | 萌娘百科 [Gemini娘](https://zh.moegirl.org.cn/Gemini%E5%A8%98) |

@@ -339,7 +339,8 @@ _OLD_DEFAULT_ERROR_REPLIES = {"（大肥魚腦袋打結了…等等再試試，�
 # the example characters, for settings files made before characters had `based_on`
 _EXAMPLE_MODELS = {"大肥魚": "DeepSeek", "大小姐": "Claude", "Grok": "Grok", "格羅克": "Grok", "豆包": "豆包",
                    "豆姐": "豆包", "Gemini": "Gemini", "哈基米": "Gemini", "GLM": "GLM",
-                   "狐狐": "GLM", "貓貓": "Gemini", "Kimi": "Kimi", "月月": "Kimi"}
+                   "狐狐": "GLM", "貓貓": "Gemini", "Kimi": "Kimi", "月月": "Kimi",
+                   "ChatGPT": "ChatGPT", "小白龍": "ChatGPT"}
 
 
 def _migrate(data: dict) -> dict:
