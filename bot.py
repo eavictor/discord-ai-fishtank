@@ -1023,7 +1023,10 @@ class FishtankBot(discord.Client):
         parts = [persona.system_prompt.strip(), "", "# 聊天環境",
                  f"- {where} 現在時間 {datetime.now():%Y-%m-%d %H:%M}。",
                  f"- 你的名字是「{persona.name}」（Discord 顯示名稱：{self.user.display_name}）。",
-                 "- 對話記錄中別人的訊息格式是「名字: 內容」；[圖片]、[語音轉文字: …] 等標記代表附件。",
+                 "- 對話記錄中別人的訊息格式是「名字: 內容」，回覆別人時是「名字（回覆 某人）: 內容」，"
+                 "「回覆 你」就是在回你說的話；[圖片]、[語音轉文字: …] 等標記代表附件。",
+                 "- 冒號前的名字就是說話的人。名字不同就是不同的人，不要把一個人說的話、做的事算到另一個人頭上，"
+                 "也不要用別人的名字叫對方。",
                  "- 直接用角色的口吻說話，不要在開頭加自己的名字或「名字:」，也不要替別人說話。",
                  f"- 回覆要像群組聊天一樣自然簡短：通常一兩句話，最長不超過 {cfg.behavior.max_reply_chars} 字，"
                  "超過會被截掉。不要分很多段，不要用標題、條列或粗體排版。查資料或解釋事情時也只講重點，"
@@ -1090,20 +1093,30 @@ class FishtankBot(discord.Client):
             if cfg.interject.let_model_skip:
                 parts.append(f"如果插話會很突兀或沒什麼好說的，就只輸出 {SKIP_TOKEN}，不要輸出其他任何文字。")
         else:
-            parts.append(f"{message.author.display_name} 正在跟你說話，請回應對話記錄中最後一則來自這位的訊息。")
+            parts.append(f"「{message.author.display_name}」正在跟你說話，請回應對話記錄中最後一則來自這位的訊息。"
+                         f"要叫對方時，叫的是「{message.author.display_name}」，不是記錄裡的其他人。")
         return "\n".join(parts)
 
-    def history_turns(self, history: list[MessageRow]) -> list[dict]:
+    async def history_turns(self, history: list[MessageRow]) -> list[dict]:
+        """The conversation as chat turns. They say who answered whom: without it the model has to guess which
+        person an earlier reply was meant for, and mixes people up."""
         characters = getattr(self.hub, "bots", {})
+        answered = await replied_to(self.db, history)
         turns = []
         for row in history:
+            to = answered.get(row.reply_to_id)
             if row.author_id == self.user.id:
                 content = strip_tool_markup(row.content)
                 if content:   # a reply that was only leaked tool-call text would teach the model to do it again
+                    if to:   # said before the reply, not in it, so the model doesn't start writing such notes itself
+                        turns.append({"role": "user", "content": [text_part(f"[系統提醒] 你的下一則是回覆「{to.author_name}」。")]})
                     turns.append({"role": "assistant", "content": [text_part(content)]})
             else:
                 tag = "（角色）" if row.author_id in characters else "（bot）" if row.is_bot else ""
-                turns.append({"role": "user", "content": [text_part(f"{tag}{row.author_name}: {row.content}")]})
+                whom = ""
+                if to and to.author_id != row.author_id:
+                    whom = f"（回覆 {'你' if to.author_id == self.user.id else to.author_name}）"
+                turns.append({"role": "user", "content": [text_part(f"{tag}{row.author_name}{whom}: {row.content}")]})
         return turns
 
     # ---- character lock ----------------------------------------------------
@@ -1178,7 +1191,7 @@ class FishtankBot(discord.Client):
             text = strip_tool_markup(text)
         text = text.strip()
         for n in {self.persona.name, self.user.display_name, self.user.name}:
-            text = re.sub(rf"^\s*{re.escape(n)}\s*[:：]\s*", "", text)
+            text = re.sub(rf"^\s*{re.escape(n)}\s*(?:（回覆[^）\n]*）)?\s*[:：]\s*", "", text)
         return text.strip()
 
     # ---- responding --------------------------------------------------------
@@ -1273,7 +1286,9 @@ class FishtankBot(discord.Client):
                     # the newest text pulls hardest, so restate who is speaking right before the reply
                     current_parts.append(text_part(f"[系統提醒] 接下來輪到你「{persona.name}」說話。用{persona.name}自己的口吻，"
                                                    "不要模仿上面其他人的語氣或口頭禪，也不要重複別人的話。"))
-                turns = self.history_turns(history) + [{"role": "user", "content": current_parts}]
+                if not interject:   # same words as in the history, see history_turns
+                    current_parts.append(text_part(f"[系統提醒] 你的下一則是回覆「{message.author.display_name}」。"))
+                turns = await self.history_turns(history) + [{"role": "user", "content": current_parts}]
                 llm = self.hub.llms.get(provider)
                 web = self.hub.web
                 tools: list[dict] = []
@@ -1739,6 +1754,13 @@ async def _shrink_user(store: AsyncStore, cfg: AppConfig, llms: LLMPool, charact
     return False
 
 
+async def replied_to(store: AsyncStore, rows: list[MessageRow]) -> dict[int, MessageRow]:
+    """Message id -> the message, for everything these rows are replies to (as far as it's still stored)."""
+    known = {r.message_id: r for r in rows}
+    missing = {r.reply_to_id for r in rows if r.reply_to_id and r.reply_to_id not in known}
+    return known | await store.messages_by_id(sorted(missing))
+
+
 def _speaker(row: MessageRow, ids: dict[int, str]) -> str:
     if not row.is_bot:
         return row.author_name
@@ -1787,9 +1809,12 @@ async def _merge_user(store: AsyncStore, cfg: AppConfig, llms: LLMPool, characte
                     f"- [{datetime.fromtimestamp(n.created_at):%Y-%m-%d %H:%M}]（{n.written_by}記下）{n.note}"
                     for n in notes))
             if rows:
-                data.append("### 這段期間的訊息\n" + "\n".join(
-                    f"[{datetime.fromtimestamp(r.created_at):%Y-%m-%d %H:%M}] {_speaker(r, ids)}: {r.content}"
-                    for r in rows))
+                answered = await replied_to(store, rows)
+                data.append("### 這段期間的訊息（冒號前是說話的人，名字不同就是不同的人。角色有時會叫錯人："
+                            "角色用別人的名字叫某人，不代表那是他的暱稱，不要這樣記）\n" + "\n".join(
+                    f"[{datetime.fromtimestamp(r.created_at):%Y-%m-%d %H:%M}] {_speaker(r, ids)}"
+                    + (f"（回覆 {to.author_name}）" if (to := answered.get(r.reply_to_id)) and to.author_id != r.author_id else "")
+                    + f": {r.content}" for r in rows))
             prompt = fill_template(mc.update_prompt, {
                 "characters": characters, "persona": characters, "user": user_name, "max_chars": mc.max_memory_chars,
                 "memory": base if base and base.strip() else "（還沒有記憶）", "messages": "\n\n".join(data)})

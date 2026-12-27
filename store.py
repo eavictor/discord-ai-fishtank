@@ -423,6 +423,13 @@ class Store:
             m = s.get(Message, message_id)
             return MessageRow.of(m) if m else None
 
+    def messages_by_id(self, ids: list[int]) -> dict[int, MessageRow]:
+        if not ids:
+            return {}
+        with self.Session() as s:
+            return {m.message_id: MessageRow.of(m)
+                    for m in s.scalars(select(Message).where(Message.message_id.in_(ids)))}
+
     def recent_messages(self, channel_id: int, before_id: int, limit: int) -> list[MessageRow]:
         with self.Session() as s:
             rows = s.scalars(select(Message)
