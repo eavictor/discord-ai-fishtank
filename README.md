@@ -103,7 +103,7 @@ python -m venv .venv
 |---|---|---|---|
 | 大肥魚 | DeepSeek | 大肥魚、肥魚、鯨魚娘 | 萌娘百科 [DeepSeek娘](https://zh.moegirl.org.cn/DeepSeek%E5%A8%98)、百度百科 [大肥鱼](https://baike.baidu.com/item/%E5%A4%A7%E8%82%A5%E9%B1%BC/69656957) |
 | 大小姐 | Claude | 大小姐、克勞德 | 萌娘百科 [Claude娘](https://zh.moegirl.org.cn/Claude%E5%A8%98) |
-| 大傻龍 | ChatGPT | 大傻龍、大肥龍、小白龍、防禦龍、龍媽、Chappie、チャッピー | 萌娘百科 [ChatGPT娘](https://zh.moegirl.org.cn/ChatGPT%E5%A8%98) |
+| 大傻龍 | ChatGPT | 大傻龍、傻龍、沙雕龍、大肥龍、肥龍、小白龍、防禦龍、龍媽、Chappie、チャッピー | 萌娘百科 [ChatGPT娘](https://zh.moegirl.org.cn/ChatGPT%E5%A8%98) |
 | 格羅克 | Grok | 格羅克、千金大小姐 | 萌娘百科 [Grok娘](https://zh.moegirl.org.cn/Grok) |
 | 豆姐 | 豆包 | 豆姐、豆包 | 萌娘百科 [豆包](https://zh.moegirl.org.cn/%E8%B1%86%E5%8C%85AI) |
 | 貓貓 | Gemini | 貓貓、哈基米、北美大豆包、北美豆包、雙子娘 | 萌娘百科 [Gemini娘](https://zh.moegirl.org.cn/Gemini%E5%A8%98) |
