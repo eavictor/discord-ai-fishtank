@@ -167,6 +167,7 @@ Discord 語音訊息、音訊附件、影片的聲音都能轉成文字給角色
 
 - 角色可以用 `web_search` 搜尋、`fetch_url` 讀網頁（function calling，由程式代為執行，不需要瀏覽器擴充功能）；使用者貼的連結會自動讀取。
 - 搜尋依序嘗試自架 SearXNG → Brave Search API（沒設定或失敗就換下一個；都沒設定就只讀網頁），不使用 Google / Bing 等公開搜尋網站。
+- 相同的搜尋不會重複跑：預設 10 分鐘內搜過（在「網路搜尋 / 影音」頁的「搜尋結果保留多久」調整）一樣的關鍵字，所有角色共用那次的結果；同時搜一樣的，只送出一次、一起等結果。大小寫、全形半形和空白不同也算一樣，用字不同（包括繁體和簡體）就會重新搜。失敗或沒有結果的不會保留。
 - SearXNG 的架法見 [SEARXNG.md](SEARXNG.md)（Docker Compose），飛牛OS 見 [SEARXNG_FNOS.md](SEARXNG_FNOS.md)。
 
 ### 無頭瀏覽器讀網頁

@@ -13,6 +13,8 @@ import logging
 import re
 import socket
 import ssl
+import time
+import unicodedata
 from urllib.parse import urljoin, urlparse
 
 import aiohttp
@@ -29,6 +31,7 @@ MEDIA_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".mp4", ".mov", "
 SKIP_HOSTS = ("cdn.discordapp.com", "media.discordapp.net", "tenor.com", "giphy.com")
 MAX_BYTES = 3 * 1024 * 1024
 MIN_USEFUL_CHARS = 200   # less text than this from a plain fetch -> probably needs JavaScript; try the browser
+SEARCH_KEEP_MAX = 200    # how many searches are remembered
 UNREADABLE = "看不到這個網頁"
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -99,6 +102,8 @@ class WebTools:
         self._session: aiohttp.ClientSession | None = None
         self._browser: BrowserReader | None = None
         self._host_cache: dict[str, bool] = {}
+        self._searched: dict[tuple, tuple[float, list[dict], list[str]]] = {}   # search -> (when, results, problems)
+        self._searching: dict[tuple, asyncio.Task] = {}                         # searches under way
 
     async def _http(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -113,6 +118,10 @@ class WebTools:
         return self._session
 
     async def close(self) -> None:
+        running = list(self._searching.values())
+        for task in running:
+            task.cancel()
+        await asyncio.gather(*running, return_exceptions=True)
         if self._session and not self._session.closed:
             await self._session.close()
         if self._browser is not None:
@@ -162,10 +171,36 @@ class WebTools:
 
     # ---- search ----------------------------------------------------------
     async def search(self, query: str) -> tuple[list[dict], list[str]]:
-        """Try SearXNG, then the Brave Search API; skip any that is not set up or fails.
-        Returns (results, problems met along the way)."""
+        """Returns (results, problems met along the way). The same search by several characters is made once:
+        those who ask while it is under way wait for it, and those who ask later get the kept result."""
+        query = " ".join(query.split())
         if not query or not self.search_enabled:
             return [], []
+        c = self.cfg
+        key = (unicodedata.normalize("NFKC", query).casefold(), c.searxng_url, c.brave_api_key, c.max_results)
+        kept = self._searched.get(key)
+        if kept and time.monotonic() - kept[0] < c.search_keep_minutes * 60:
+            log.info("🔎 剛搜過一樣的，直接用上次的結果：%s", query)
+            return kept[1], kept[2]
+        task = self._searching.get(key)
+        if task is None:
+            task = self._searching[key] = asyncio.create_task(self._search_and_keep(key, query))
+            task.add_done_callback(lambda _: self._searching.pop(key, None))
+        else:
+            log.info("🔎 正在搜一樣的，等它的結果：%s", query)
+        return await asyncio.shield(task)   # one reply being cancelled doesn't take the search from the others
+
+    async def _search_and_keep(self, key: tuple, query: str) -> tuple[list[dict], list[str]]:
+        results, problems = await self._search(query)
+        if results:   # a failed or empty search is tried again next time
+            self._searched.pop(key, None)
+            while len(self._searched) >= SEARCH_KEEP_MAX:
+                del self._searched[next(iter(self._searched))]   # the oldest
+            self._searched[key] = (time.monotonic(), results, problems)
+        return results, problems
+
+    async def _search(self, query: str) -> tuple[list[dict], list[str]]:
+        """Try SearXNG, then the Brave Search API; skip any that is not set up or fails."""
         problems: list[str] = []
         for name, engine, configured in (("SearXNG", self._searxng, self.cfg.searxng_url.strip()),
                                          ("Brave Search API", self._brave, self.cfg.brave_api_key.strip())):

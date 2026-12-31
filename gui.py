@@ -1927,6 +1927,11 @@ class MainWindow(QMainWindow):
         f.addRow(hint("搜尋時依序嘗試 ① → ②，沒設定或失敗就換下一個；兩個都沒設定時，角色不會有搜尋功能，只能讀網頁。"))
         self.w_max_results = spin(1, 20)
         f.addRow("每次搜尋取幾筆結果", self.w_max_results)
+        self.w_search_keep = spin(0, 1440, 5, " 分鐘")
+        self.w_search_keep.setSpecialValueText("不保留")
+        self.w_search_keep.setToolTip("這段時間內搜尋一樣的關鍵字，直接用上次的結果，不重新搜；所有角色共用。\n"
+                                      "調到 0 就是不保留，但同時搜一樣的還是只搜一次。")
+        f.addRow("搜尋結果保留多久", self.w_search_keep)
         self.w_rounds = spin(1, 10)
         f.addRow("每次回覆最多搜尋 / 讀網頁幾次", self.w_rounds)
         self.w_interject = QCheckBox("插話時也可以上網")
@@ -3024,6 +3029,7 @@ class MainWindow(QMainWindow):
         self.w_searx.setText(wc.searxng_url)
         self.w_brave.setText(wc.brave_api_key)
         self.w_max_results.setValue(wc.max_results)
+        self.w_search_keep.setValue(wc.search_keep_minutes)
         self.w_rounds.setValue(wc.tool_rounds)
         self.w_interject.setChecked(wc.tools_when_interjecting)
         self.w_links.setChecked(wc.read_links_in_messages)
@@ -3110,6 +3116,7 @@ class MainWindow(QMainWindow):
                     "searxng_url": self.w_searx.text().strip(),
                     "brave_api_key": self.w_brave.text().strip(),
                     "max_results": self.w_max_results.value(),
+                    "search_keep_minutes": self.w_search_keep.value(),
                     "tool_rounds": self.w_rounds.value(),
                     "tools_when_interjecting": self.w_interject.isChecked(),
                     "read_links_in_messages": self.w_links.isChecked(),

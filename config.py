@@ -62,6 +62,7 @@ class WebConfig(BaseModel):
     searxng_url: str = ""                 # e.g. http://127.0.0.1:8888 ; "" = skip
     brave_api_key: str = ""               # "" = skip
     max_results: int = 5
+    search_keep_minutes: int = 10         # the same search again within this time reuses the result; 0 = never
     read_links_in_messages: bool = True   # links people paste are read and given to the model
     max_links: int = 2
     max_page_chars: int = 4000
