@@ -163,6 +163,16 @@ Chat 選「讀寫」的話，還要照官方說明設定 Chat app。
 
 舊的分服務伺服器（`https://agent365.svc.cloud.microsoft/agents/servers/` 加上 `mcp_MailTools`、`mcp_CalendarTools`、`mcp_TeamsServer` 等）還在，但微軟[不建議新專案使用](https://learn.microsoft.com/en-us/microsoft-agent-365/tooling-servers-overview)。Microsoft 365 只測到打開登入頁為止，還沒有用真的帳號登入測試。
 
+### 同時呼叫工具
+
+依 MCP 伺服器的「位址＋port」排隊，所有角色共用：
+
+- 位址和 port 都相同 → 一次只執行一個工具，前一個做完（或失敗、逾時）才輪到下一個。例如兩個服務都在 `http://localhost:8000`。
+- 位址或 port 不同 → 可以同時執行。例如 `localhost:8000` 和 `localhost:8001`，或 Notion 和 GitHub。
+- 用指令啟動的服務（stdio）沒有 port，每個服務各自排隊。
+
+同一則回覆裡的工具本來就是一個接一個執行。這裡的 port 是 MCP 伺服器網址的 port，和登入用的「回呼埠」無關；登入一次只能登入一個服務。
+
 ### 登入後要知道的事
 
 - 自己建立 OAuth app 時，回呼網址填 `http://localhost:47813/callback`。埠號 47813 只在登入時使用；被別的程式佔用時可以在「MCP」頁的「回呼埠」換一個，所有服務共用。

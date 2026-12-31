@@ -356,6 +356,19 @@ def _plain_error(e: BaseException) -> str:
     return f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
 
 
+def endpoint(cfg: McpServerConfig) -> tuple:
+    """Where the server's calls go: address and port, or for a program we start ourselves, that program."""
+    if cfg.transport == "stdio":
+        return ("stdio", cfg.name)
+    url = urlparse(cfg.url.strip())
+    host = url.hostname or ""
+    try:
+        port = url.port
+    except ValueError:   # not a number: the call will fail and say so
+        port = None
+    return ("localhost" if host in ("127.0.0.1", "::1") else host, port or (443 if url.scheme == "https" else 80))
+
+
 class McpManager:
     """All configured MCP servers. See keep() for when they are connected."""
 
@@ -363,6 +376,7 @@ class McpManager:
         self._servers: dict[str, _Server] = {}
         self._by_prefix: dict[str, _Server] = {}
         self._pending_close: list[_Server] = []
+        self._queues: dict[tuple, asyncio.Lock] = {}   # endpoint() -> held while a tool call runs there
         self.apply(servers)
 
     def apply(self, servers: list[McpServerConfig]) -> None:
@@ -445,6 +459,17 @@ class McpManager:
 
     async def call(self, tool_name: str, args: dict, allowed_servers: list[str], user_id: int,
                    is_bot: bool = False) -> str:
+        """One call at a time per address and port, whichever character it is for; different ones run side by side."""
+        prefix = tool_name.partition("__")[0]
+        while server := self._by_prefix.get(prefix):
+            place = endpoint(server.cfg)
+            async with self._queues.setdefault(place, asyncio.Lock()):
+                now = self._by_prefix.get(prefix)   # the settings may have changed while this waited its turn
+                if now is None or endpoint(now.cfg) == place:
+                    return await self._call(tool_name, args, allowed_servers, user_id, is_bot)
+        return f"沒有這個工具：{tool_name}"
+
+    async def _call(self, tool_name: str, args: dict, allowed_servers: list[str], user_id: int, is_bot: bool) -> str:
         prefix, _, tool = tool_name.partition("__")
         server = self._by_prefix.get(prefix)
         if server is None or server.cfg.name not in allowed_servers:
