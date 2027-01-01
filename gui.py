@@ -1164,9 +1164,34 @@ class MainWindow(QMainWindow):
         self.p_name = QLineEdit()
         self.p_name.textEdited.connect(self._on_provider_name_edited)
         form.addRow("名稱", self.p_name)
+        can = QHBoxLayout()
+        self.p_chat = QCheckBox("對話")
+        self.p_chat.setToolTip("聊天、回話。只用來把聲音變成文字的模型（Whisper、Qwen-ASR）不要勾。")
+        self.p_vision = QCheckBox("看圖片")
+        self.p_vision.setToolTip("圖片是跟著對話一起送的，所以勾這個會一起勾「對話」。\n"
+                                 "勾「對話」不代表會拿它聊天；哪個功能用哪個服務，在「模型分配 / 語音」頁選。")
+        self.p_video = QCheckBox("看整段影片")
+        self.p_video.setToolTip("Gemini、Qwen-VL（vLLM）、Basalt、TensorFold v1.4.1 以上（/v1/models 的 input_types 有 video）\n"
+                                "等支援 video_url 的伺服器才勾，而且要能看圖片、是 OpenAI 類型。\n"
+                                "大部分本機伺服器不收影片，不勾就好：影片會截幾張畫面當圖片送。\n"
+                                "勾了但伺服器拒收時，會自動改送截圖重試。\n"
+                                "這裡只管畫面。影片的聲音另外轉成文字，由使用中的聽聲音服務處理。")
+        self.p_hear = QCheckBox("聽聲音")
+        self.p_hear.setToolTip("能把聲音變成文字（只有 OpenAI 類型）。錄音整段送出，不需要支援串流。\n"
+                               "只勾這個：伺服器要有 /v1/audio/transcriptions，例如 Whisper、Qwen-ASR。\n"
+                               "和「對話」一起勾：同一個模型兩種都會，伺服器的 /v1/chat/completions 要收 input_audio。\n"
+                               "同一家雲端但語音是另一個模型：按「複製」多一筆，只勾「聽聲音」，再填語音模型。")
+        # `clicked`, not `toggled`: filling the form is not the owner changing it
+        for box, fn in ((self.p_chat, self._on_provider_chat), (self.p_vision, self._on_provider_vision),
+                        (self.p_video, self._on_provider_video), (self.p_hear, self._on_provider_hear)):
+            box.clicked.connect(fn)
+            can.addWidget(box)
+        can.addStretch(1)
+        form.addRow("這個模型能", can)
         self.p_type = QComboBox()
         self.p_type.addItem("OpenAI 相容 (/v1/chat/completions)", "openai")
         self.p_type.addItem("Anthropic 相容 (/v1/messages)", "anthropic")
+        self.p_type.activated.connect(self._on_provider_type)
         form.addRow("API 類型", self.p_type)
         self.p_url = QLineEdit()
         self.p_url.setPlaceholderText("留空 = 官方網址；本機伺服器例如 http://127.0.0.1:8080/v1")
@@ -1181,6 +1206,29 @@ class MainWindow(QMainWindow):
         mrow.addWidget(self.p_model, 1)
         mrow.addWidget(fetch)
         form.addRow("模型", mrow)
+        arow = QHBoxLayout()
+        self.p_audio_max = spin(5, 3600, 30, " 秒")
+        self.p_audio_max.setToolTip("錄音比這個長時，切成幾段依序送出（在安靜的地方切）。\n"
+                                    "模型一次只能聽 30 秒就填 30；不知道就留 600。")
+        self.p_audio_test = QPushButton("測試聲音…")
+        self.p_audio_test.setToolTip("選一個音訊檔或影片檔，看它聽寫出什麼。")
+        self.p_audio_test.clicked.connect(self._test_audio)
+        arow.addWidget(self.p_audio_max, 1)
+        arow.addWidget(self.p_audio_test)
+        form.addRow("每段最長", arow)
+        self.p_audio_hint = hint("這是把聲音切成幾段送，不是影片長度上限。要改最長能看幾分鐘，到「網路搜尋 / 影音」頁的「影片、錄音最長」。")
+        form.addRow("", self.p_audio_hint)
+        urow = QHBoxLayout()
+        self.p_audio_state = QLabel()
+        self.p_audio_use = QPushButton("用這個聽聲音")
+        self.p_audio_use.setToolTip("所有角色都改用這個服務聽語音訊息、音訊檔和影片的聲音，按「儲存設定」後生效。\n"
+                                    "和在「模型分配 / 語音」頁選它是一樣的。")
+        self.p_audio_use.clicked.connect(self._use_provider_audio)
+        urow.addWidget(self.p_audio_state, 1)
+        urow.addWidget(self.p_audio_use)
+        form.addRow("使用狀態", urow)
+        self.p_layout = form
+        self.p_audio_rows = (arow, self.p_audio_hint, urow)
         self.p_temp = dspin(-0.05, 2.0, 0.05)
         self.p_temp.setSpecialValueText("不傳送")
         form.addRow("Temperature", self.p_temp)
@@ -1198,58 +1246,35 @@ class MainWindow(QMainWindow):
         form.addRow("思考強度", self.p_reason)
         self.p_timeout = dspin(5, 3600, 5, 0, " 秒")
         form.addRow("逾時", self.p_timeout)
-        self.p_vision = QCheckBox("這個模型能看圖片")
-        form.addRow("", self.p_vision)
         self.p_max_img = spin(0, 64, 1, " 張")
         self.p_max_img.setSpecialValueText("不限")
         self.p_max_img.setToolTip("伺服器一次請求最多收幾張圖（例如本機伺服器的 --vision-max-images）。\n"
                                   "影片截圖超過時會拼成一張；不知道就留「不限」，伺服器拒收時會自動照它說的上限重送。")
         form.addRow("每次最多幾張圖", self.p_max_img)
-        self.p_video = QCheckBox("這個模型能直接看整段影片（只有 OpenAI 類型；不勾 = 改送幾張影片截圖）")
-        self.p_video.setToolTip("Gemini、Qwen-VL（vLLM）、Basalt、TensorFold v1.4.1 以上（/v1/models 的 input_types 有 video）\n"
-                                "等支援 video_url 的伺服器才勾。\n"
-                                "大部分本機伺服器和 Anthropic 不收影片，不勾就好：影片會截幾張畫面當圖片送。\n"
-                                "勾了但伺服器拒收時，會自動改送截圖重試。")
-        form.addRow("", self.p_video)
-        self.p_audio = QComboBox()
-        self.p_audio.addItem("不能聽聲音", "")
-        self.p_audio.addItem("語音辨識 API（/v1/audio/transcriptions）", "transcriptions")
-        self.p_audio.addItem("對話時收聲音（/v1/chat/completions 的 input_audio）", "chat")
-        self.p_audio.setToolTip("這個服務能把聲音變成文字時才選（只有 OpenAI 類型）。整段錄音一次送出，不需要支援串流。\n"
-                                "選好後，到「模型分配 / 語音」頁指定用它來聽語音訊息和影片的聲音。")
-        self.p_audio.currentIndexChanged.connect(self._on_provider_audio)
-        form.addRow("聲音", self.p_audio)
-        arow = QHBoxLayout()
-        self.p_audio_max = spin(5, 3600, 30, " 秒")
-        self.p_audio_max.setToolTip("錄音比這個長時，切成幾段依序送出（在安靜的地方切）。\n"
-                                    "模型一次只能聽 30 秒就填 30；不知道就留 600。")
-        self.p_audio_test = QPushButton("測試聲音…")
-        self.p_audio_test.setToolTip("選一個音訊檔或影片檔，看它聽寫出什麼。")
-        self.p_audio_test.clicked.connect(self._test_audio)
-        arow.addWidget(self.p_audio_max, 1)
-        arow.addWidget(self.p_audio_test)
-        form.addRow("每段最長", arow)
-        self.p_audio_hint = hint("這是把聲音切成幾段送，不是影片長度上限。要改最長能看幾分鐘，到「網路搜尋 / 影音」頁的「影片、錄音最長」。")
-        form.addRow("", self.p_audio_hint)
-        self.p_layout = form
-        self.p_audio_row = arow
         self.p_tools = QCheckBox("支援工具呼叫 / function calling（上網搜尋需要）")
         form.addRow("", self.p_tools)
         self.p_headers = mono(QPlainTextEdit())
         self.p_headers.setPlaceholderText("YAML，例如：\nX-Custom: value")
-        self.p_headers.setMaximumHeight(70)
+        self.p_headers.setMaximumHeight(46)
         form.addRow("額外 HTTP headers", self.p_headers)
         self.p_body = mono(QPlainTextEdit())
         self.p_body.setPlaceholderText("YAML，會合併進每個請求的 JSON，例如：\ntop_p: 0.9")
-        self.p_body.setMaximumHeight(70)
+        self.p_body.setMaximumHeight(46)
         form.addRow("額外請求參數", self.p_body)
         test = QPushButton("測試連線（送一句話）")
         test.clicked.connect(self._test_provider)
         form.addRow("", test)
-        form.addRow(hint("推理模型的思考內容也會吃掉輸出 tokens；如果回覆常常是空的，把「最大輸出 tokens」調大，"
+        about = hint("推理模型的思考內容也會吃掉輸出 tokens；如果回覆常常是空的，把「最大輸出 tokens」調大，"
                          "或把思考強度設成 low / none。\n"
-                         "模型和思考強度主要是雲端服務才需要挑；本機伺服器通常啟動時就固定好了，模型留空、思考強度留空即可。"))
-        outer.addWidget(right, 3)
+                         "模型和思考強度主要是雲端服務才需要挑；本機伺服器通常啟動時就固定好了，模型留空、思考強度留空即可。")
+        form.addRow(about)
+        # what only a chat model has; a speech service doesn't show these
+        self.p_chat_rows = (self.p_temp, self.p_max_tokens, self.p_max_param, self.p_reason, self.p_tools, test, about)
+        self._update_provider_rows()
+        side = QVBoxLayout()
+        side.addWidget(right)
+        side.addStretch(1)   # few rows stay together at the top
+        outer.addLayout(side, 3)
         self.p_form = right
         return w
 
@@ -1263,6 +1288,7 @@ class MainWindow(QMainWindow):
                 raise ValueError(f"{what} 必須是 YAML 的 key: value 格式")
             return data
 
+        sees, watches = self._provider_sight()
         return ProviderConfig(
             name=self.p_name.text().strip() or "unnamed",
             type=self.p_type.currentData(),
@@ -1274,10 +1300,10 @@ class MainWindow(QMainWindow):
             max_tokens_param=self.p_max_param.currentText(),
             reasoning_effort=self.p_reason.currentText().strip(),
             timeout=self.p_timeout.value(),
-            supports_vision=self.p_vision.isChecked(),
-            supports_video=self.p_video.isChecked(),
+            supports_vision=sees,
+            supports_video=watches,
             max_images_per_request=self.p_max_img.value(),
-            audio_api=self.p_audio.currentData(),
+            audio_api=self._audio_api(),
             audio_max_seconds=self.p_audio_max.value(),
             supports_tools=self.p_tools.isChecked(),
             extra_headers={str(k): str(v) for k, v in parse_yaml(self.p_headers, "額外 headers").items()},
@@ -1298,18 +1324,56 @@ class MainWindow(QMainWindow):
         self.p_max_param.setCurrentText(p.max_tokens_param)
         self.p_reason.setEditText(p.reasoning_effort)
         self.p_timeout.setValue(p.timeout)
-        self.p_vision.setChecked(p.supports_vision)
-        self.p_video.setChecked(p.supports_video)
+        chats = p.audio_api != "transcriptions"
+        self.p_vision.setChecked(chats and p.supports_vision)
+        self.p_video.setChecked(chats and p.supports_video)
         self.p_max_img.setValue(p.max_images_per_request)
-        self.p_audio.blockSignals(True)   # filling the form is not the owner changing it
-        self._set_combo_data(self.p_audio, p.audio_api)
-        self.p_audio.blockSignals(False)
+        self.p_chat.setChecked(chats)
+        self.p_hear.setChecked(bool(p.audio_api))
         self.p_audio_max.setValue(p.audio_max_seconds)
-        self.p_layout.setRowVisible(self.p_audio_row, bool(p.audio_api))
-        self.p_layout.setRowVisible(self.p_audio_hint, bool(p.audio_api))
         self.p_tools.setChecked(p.supports_tools)
         self.p_headers.setPlainText(yaml.safe_dump(p.extra_headers, allow_unicode=True) if p.extra_headers else "")
         self.p_body.setPlainText(yaml.safe_dump(p.extra_body, allow_unicode=True) if p.extra_body else "")
+        self._update_provider_rows()
+
+    def _update_provider_rows(self) -> None:
+        """Only the rows that matter for what this model can do, and whether it is the one listening."""
+        api = self._audio_api()
+        speech = api == "transcriptions"
+        for row in self.p_audio_rows:
+            self.p_layout.setRowVisible(row, bool(api))
+        for row in self.p_chat_rows:
+            self.p_layout.setRowVisible(row, not speech)
+        self.p_layout.setRowVisible(self.p_max_img, not speech and self.p_vision.isChecked())
+        takes_all = self.p_type.currentData() == "openai"   # the other kind takes neither; what is on can be turned off
+        self.p_video.setEnabled(takes_all or self.p_video.isChecked())
+        self.p_hear.setEnabled(takes_all or self.p_hear.isChecked())
+        self.p_layout.setRowVisible(self.p_type, not speech or self.p_type.currentData() != "openai")
+        self.p_body.setPlaceholderText("YAML，一般留空；會合併進每個請求" if speech else
+                                       "YAML，會合併進每個請求的 JSON，例如：\ntop_p: 0.9")
+        if hasattr(self, "t_mode"):   # the other tab is built later
+            used = self.t_provider.currentData() if self.t_mode.currentData() == "provider" else ""
+            p = self._providers[self._prov_idx] if 0 <= self._prov_idx < len(self._providers) else None
+            mine, works = bool(p and used == p.name), bool(p and p.type == "openai")
+            self.p_audio_state.setText("只有 OpenAI 相容的服務能聽聲音" if not works else
+                                       "使用中：所有角色都用這個聽聲音" if mine else
+                                       f"還沒使用，目前用「{used}」聽聲音" if used else
+                                       "還沒使用，目前用本機 faster-whisper" if self.t_mode.currentData() == "local" else
+                                       "還沒使用，角色現在聽不到聲音")
+            self.p_audio_use.setVisible(bool(api) and works and not mine)   # in a hidden row it would float over the rest
+
+    def _use_provider_audio(self) -> None:
+        if 0 <= self._prov_idx < len(self._providers):
+            self._refresh_routing()
+            self._set_combo_data(self.t_provider, self._providers[self._prov_idx].name)
+            self._set_combo_data(self.t_mode, "provider")
+            self._update_speech_rows()
+
+    def _on_provider_type(self) -> None:
+        if not self._loading and 0 <= self._prov_idx < len(self._providers):
+            self._providers[self._prov_idx] = self._providers[self._prov_idx].model_copy(
+                update={"type": self.p_type.currentData()})
+            self._refresh_routing()
 
     def _commit_provider(self) -> None:
         if 0 <= self._prov_idx < len(self._providers):
@@ -1338,13 +1402,59 @@ class MainWindow(QMainWindow):
             self._providers[self._prov_idx] = self._providers[self._prov_idx].model_copy(update={"name": text})
             self._refresh_routing(rename=(old, text))
 
-    def _on_provider_audio(self) -> None:
-        api = self.p_audio.currentData()
-        self.p_layout.setRowVisible(self.p_audio_row, bool(api))
-        self.p_layout.setRowVisible(self.p_audio_hint, bool(api))
+    def _audio_api(self) -> str:
+        """How this service takes sound: one that can also chat gets it in the chat, others have an address for it."""
+        return "" if not self.p_hear.isChecked() else "chat" if self.p_chat.isChecked() else "transcriptions"
+
+    def _provider_sight(self) -> tuple[bool, bool]:
+        """(sees pictures, watches videos). Both go with a chat, so without 對話 the boxes are off; what they were is
+        kept in the service and comes back with 對話."""
+        if not self.p_chat.isChecked() and 0 <= self._prov_idx < len(self._providers):
+            p = self._providers[self._prov_idx]
+            return p.supports_vision, p.supports_video
+        return self.p_vision.isChecked(), self.p_video.isChecked()
+
+    def _on_provider_chat(self) -> None:
+        if not self.p_chat.isChecked() and not self.p_hear.isChecked():   # a model that can do nothing is no use
+            (self.p_hear if self.p_hear.isEnabled() else self.p_chat).setChecked(True)
         if 0 <= self._prov_idx < len(self._providers):
-            self._providers[self._prov_idx] = self._providers[self._prov_idx].model_copy(update={"audio_api": api})
+            p = self._providers[self._prov_idx]
+            if self.p_chat.isChecked():
+                sees, watches = (self.p_vision.isChecked() or p.supports_vision, self.p_video.isChecked() or p.supports_video)
+            else:
+                self._providers[self._prov_idx] = p.model_copy(update={
+                    "supports_vision": self.p_vision.isChecked(), "supports_video": self.p_video.isChecked()})
+                sees = watches = False
+            self.p_vision.setChecked(sees)
+            self.p_video.setChecked(watches)
+        self._provider_abilities_changed()
+
+    def _on_provider_hear(self) -> None:
+        if not self.p_hear.isChecked():
+            self.p_chat.setChecked(True)
+        self._provider_abilities_changed()
+
+    def _on_provider_vision(self) -> None:
+        if not self.p_vision.isChecked():
+            self.p_video.setChecked(False)   # a video is only sent to a model that sees
+        self._sight_needs_chat()
+
+    def _on_provider_video(self) -> None:
+        if self.p_video.isChecked():
+            self.p_vision.setChecked(True)
+        self._sight_needs_chat()
+
+    def _sight_needs_chat(self) -> None:
+        if self.p_vision.isChecked():
+            self.p_chat.setChecked(True)   # pictures and videos are sent along with what is said
+        self._provider_abilities_changed()
+
+    def _provider_abilities_changed(self) -> None:
+        if 0 <= self._prov_idx < len(self._providers):
+            self._providers[self._prov_idx] = self._providers[self._prov_idx].model_copy(
+                update={"audio_api": self._audio_api()})
             self._refresh_routing()
+        self._update_provider_rows()
 
     def _test_audio(self) -> None:
         try:
@@ -1502,7 +1612,7 @@ class MainWindow(QMainWindow):
         self.t_provider = QComboBox()
         self.t_provider.currentIndexChanged.connect(self._update_speech_rows)
         tf.addRow("AI 服務", self.t_provider)
-        self.t_none = hint("還沒有能聽聲音的服務：到「AI 服務」頁新增或選一個，把「聲音」改成它支援的方式。")
+        self.t_none = hint("還沒有能聽聲音的服務：到「AI 服務」頁新增或選一個，勾「聽聲音」。")
         tf.addRow("", self.t_none)
         self.t_lang = QLineEdit()
         self.t_lang.setPlaceholderText("留空自動偵測，例如 zh")
@@ -1527,8 +1637,11 @@ class MainWindow(QMainWindow):
                               (self.t_lang, mode != "disabled"), (self.t_all, mode != "disabled"),
                               (self.t_local_model, mode == "local"), (self.t_local_device, mode == "local")):
             self.t_form.setRowVisible(widget, shown)
+        self._update_provider_rows()
 
     def _refresh_routing(self, rename: tuple[str, str] | None = None) -> None:
+        # a speech service can't chat: only offered where it is chosen already
+        chats = {p.name for p in self._providers if p.audio_api != "transcriptions"}
         names = [p.name for p in self._providers]
         cur = self.t_provider.currentData() or ""
         if rename and cur == rename[0]:
@@ -1552,7 +1665,8 @@ class MainWindow(QMainWindow):
             if allow_empty:
                 combo.addItem("（同對話）", "")
             for n in names:
-                combo.addItem(n, n)
+                if n in chats or n == cur or not chats:
+                    combo.addItem(n, n)
             idx = combo.findData(cur)
             combo.setCurrentIndex(idx if idx >= 0 else 0)
             combo.blockSignals(False)
@@ -1564,10 +1678,16 @@ class MainWindow(QMainWindow):
             self.a_provider.clear()
             self.a_provider.addItem("（用「模型分配」頁的對話模型）", "")
             for n in names:
-                self.a_provider.addItem(n, n)
+                if n in chats or n == cur:
+                    self.a_provider.addItem(n, n)
             idx = self.a_provider.findData(cur)
             self.a_provider.setCurrentIndex(idx if idx >= 0 else 0)
             self.a_provider.blockSignals(False)
+
+    def _set_service(self, combo: QComboBox, name: str) -> None:
+        if name and combo.findData(name) < 0 and any(p.name == name for p in self._providers):
+            combo.addItem(name, name)   # a speech service someone chose anyway: show it, don't change it
+        self._set_combo_data(combo, name)
 
     def _set_combo_data(self, combo: QComboBox, value) -> None:
         idx = combo.findData(value)
@@ -1707,7 +1827,7 @@ class MainWindow(QMainWindow):
         self.a_enabled.setChecked(p.enabled)
         self.a_token.setText(p.discord_token)
         self.a_client_id.setText(p.client_id)
-        self._set_combo_data(self.a_provider, p.chat_provider)
+        self._set_service(self.a_provider, p.chat_provider)
         self.a_channels.setText(ids_to_text(p.allowed_channels))
         self.a_prompt.setPlainText(p.system_prompt)
         self.a_triggers.setText(", ".join(p.trigger_words))
@@ -2991,10 +3111,10 @@ class MainWindow(QMainWindow):
         self._on_persona_row(self.a_list.currentRow())
 
         self._refresh_routing()
-        self._set_combo_data(self.r_chat, cfg.routing.chat)
-        self._set_combo_data(self.r_vision, cfg.routing.vision)
-        self._set_combo_data(self.r_memory, cfg.routing.memory)
-        self._set_combo_data(self.r_interject, cfg.routing.interject)
+        self._set_service(self.r_chat, cfg.routing.chat)
+        self._set_service(self.r_vision, cfg.routing.vision)
+        self._set_service(self.r_memory, cfg.routing.memory)
+        self._set_service(self.r_interject, cfg.routing.interject)
 
         t = cfg.transcription
         self._set_combo_data(self.t_mode, t.mode)

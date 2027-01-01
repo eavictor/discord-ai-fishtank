@@ -364,9 +364,14 @@ class Store:
 
     # ---- messages --------------------------------------------------------
     def add_message(self, m: MessageRow) -> None:
-        with self.Session.begin() as s:
-            if s.get(Message, m.message_id) is None:
-                s.add(Message(**m.__dict__))
+        """Store a message once, however many characters report it at the same moment."""
+        try:
+            with self.Session.begin() as s:
+                if s.get(Message, m.message_id) is None:
+                    s.add(Message(**m.__dict__))
+        except IntegrityError:
+            if self.get_message(m.message_id) is None:
+                raise   # not because someone else stored it just now
 
     def delete_messages(self, message_ids: list[int]) -> int:
         """Delete these messages. Returns how many were removed."""
