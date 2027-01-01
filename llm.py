@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import re
+from functools import partial
 from collections.abc import Awaitable, Callable
 
 import anthropic
@@ -160,6 +161,13 @@ def image_part(media_type: str, data_b64: str) -> dict:
     return {"type": "image", "media_type": media_type, "data": data_b64}
 
 
+class CutOff(Exception):
+    """The model hit its output limit, so its answer is incomplete (see complete(whole=True))."""
+
+    def __init__(self):
+        super().__init__("模型輸出到一半就到長度上限，內容不完整")
+
+
 def strip_think(text: str) -> str:
     text = _THINK_RE.sub("", text)
     # unterminated reasoning block (model hit max_tokens while thinking)
@@ -215,9 +223,11 @@ class LLMClient:
 
     async def complete(self, system: str, messages: list[dict], *, max_tokens: int | None = None,
                        temperature: float | None = None, tools: list[dict] | None = None,
-                       tool_handler: ToolHandler | None = None, max_tool_rounds: int = 3) -> str:
+                       tool_handler: ToolHandler | None = None, max_tool_rounds: int = 3,
+                       whole: bool = False) -> str:
         """Generate a reply. With `tools` + `tool_handler`, the model may call tools (e.g. web search)
-        up to `max_tool_rounds` times before it has to answer."""
+        up to `max_tool_rounds` times before it has to answer. `whole`: raise CutOff instead of returning an
+        answer that stops half-way (for text that replaces something, such as a memory note)."""
         original = _merge_turns(messages)
 
         def prepare(native: bool) -> list[dict]:
@@ -232,7 +242,7 @@ class LLMClient:
         temperature = self.cfg.temperature if temperature is None else temperature
         if not (tools and tool_handler and self.cfg.supports_tools):
             tools, max_tool_rounds = None, 0
-        run = self._anthropic if self.cfg.type == "anthropic" else self._openai
+        run = partial(self._anthropic if self.cfg.type == "anthropic" else self._openai, whole=whole)
         has_images = any(p["type"] != "text" for m in messages for p in m["content"])
         try:
             return await run(system, messages, max_tokens, temperature, tools, tool_handler, max_tool_rounds)
@@ -282,7 +292,8 @@ class LLMClient:
         return kwargs
 
     # ---- OpenAI dialect --------------------------------------------------
-    async def _openai(self, system, messages, max_tokens, temperature, tools, tool_handler, rounds) -> str:
+    async def _openai(self, system, messages, max_tokens, temperature, tools, tool_handler, rounds,
+                      whole=False) -> str:
         conv: list[dict] = [{"role": "system", "content": system}] if system else []
         for m in messages:
             if m["role"] == "assistant" or all(p["type"] == "text" for p in m["content"]):
@@ -339,6 +350,8 @@ class LLMClient:
                         conv.append({"role": "user", "content": OUT_OF_TOOLS})
                     resp = await self._client.chat.completions.create(messages=conv, **kwargs)
                     content = resp.choices[0].message.content or "" if resp.choices else ""
+                if whole and resp.choices and resp.choices[0].finish_reason == "length":
+                    raise CutOff()
                 return content
             conv.append({"role": "assistant", "content": content, "tool_calls": [raw for _, _, _, raw in calls]})
             for cid, name, args, _ in calls:
@@ -347,7 +360,8 @@ class LLMClient:
         return ""
 
     # ---- Anthropic dialect -----------------------------------------------
-    async def _anthropic(self, system, messages, max_tokens, temperature, tools, tool_handler, rounds) -> str:
+    async def _anthropic(self, system, messages, max_tokens, temperature, tools, tool_handler, rounds,
+                         whole=False) -> str:
         conv = []
         for m in messages:
             content = []
@@ -384,6 +398,8 @@ class LLMClient:
             resp = await self._client.messages.create(messages=conv, **extra, **kwargs)
             text = "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
             uses = [b for b in resp.content if getattr(b, "type", "") == "tool_use"]
+            if whole and resp.stop_reason == "max_tokens":
+                raise CutOff()
             if resp.stop_reason != "tool_use" or not uses or round_no >= rounds:
                 return text
             conv.append({"role": "assistant", "content": [b.model_dump(exclude_none=True) for b in resp.content]})

@@ -28,7 +28,7 @@ import discord
 
 import emojis
 from config import AppConfig, PersonaConfig
-from llm import LLMPool, has_tool_markup, image_part, strip_think, strip_tool_markup, text_part, video_part
+from llm import CutOff, LLMPool, has_tool_markup, image_part, strip_think, strip_tool_markup, text_part, video_part
 from media import (ONLY_FIRST, Transcriber, download, first_part, is_audio, is_image, is_video, media_length,
                    numbered_sheet, prepare_animated, prepare_image, prepare_video, video_media_type)
 from store import LIMIT_UNIT_NAMES, LIMIT_UNITS, AsyncStore, MessageRow, Store
@@ -1495,6 +1495,7 @@ PARROT_LOOKBACK = 12   # how many recent messages by others the copy check looks
 PARROT_MIN_CHARS = 12  # copying this many characters in a row counts as parroting
 MEMORY_RETRIES = 3     # how many times to redo a merge when the note was edited while the AI was working
 MAX_BATCHES = 50       # safety stop for one user's backlog in a single run
+MIN_KEPT = 0.6         # a rewritten note shorter than this share of what it should be has lost things
 COMPRESS_TRIES = 2     # how many times to ask the model to shorten an over-long memory before cutting it
 MAX_NOTES_IN_PROMPT = 15
 EMOJI_BATCH = 16          # emoji per description request (one picture, 4 x 4)
@@ -1706,9 +1707,23 @@ def tidy_memory(text: str, characters: str = "") -> str:
     return "\n".join(out).strip()
 
 
+def drop_remarks(new: str, old: str) -> str:
+    """The model's note without what it wrote above it ("Let me try a shorter version:"). Lines the note already
+    had stay: the owner may have written them."""
+    lines, had = new.splitlines(), set(old.splitlines())
+    start = next((i for i, line in enumerate(lines) if line.lstrip().startswith(("-", "【"))), 0)
+    return "\n".join([line for line in lines[:start] if line in had] + lines[start:]).strip()
+
+
+def memory_tokens(cfg: AppConfig) -> int:
+    """Output limit for a memory note. The model's thinking counts too, so well above the note's own length."""
+    return max(4096, cfg.memory.max_memory_chars * 4)
+
+
 async def fit_memory(llm, cfg: AppConfig, characters: str, user_name: str, text: str) -> str:
     """Bring a memory note within max_memory_chars: ask the model to shorten it (up to COMPRESS_TRIES times),
-    and if it is still too long, drop the lines at the end that do not fit."""
+    and if it is still too long, drop the oldest entries. An answer that is incomplete or threw away far more
+    than needed is not used."""
     mc = cfg.memory
     limit = mc.max_memory_chars
     text = tidy_memory(text, characters)
@@ -1719,13 +1734,20 @@ async def fit_memory(llm, cfg: AppConfig, characters: str, user_name: str, text:
             "characters": characters, "persona": characters, "user": user_name, "max_chars": limit,
             "length": len(text), "memory": text})
         try:
-            out = strip_think(await llm.complete("", [{"role": "user", "content": [text_part(prompt)]}],
-                                                 max_tokens=max(2048, limit * 3)))
+            out = drop_remarks(strip_think(await llm.complete(
+                "", [{"role": "user", "content": [text_part(prompt)]}], max_tokens=memory_tokens(cfg), whole=True)), text)
+        except CutOff as e:
+            log.warning("精簡 %s 的記憶：%s，不採用（第 %d 次）", user_name, e, attempt)
+            continue
         except Exception as e:  # noqa: BLE001
             log.warning("精簡 %s 的記憶失敗: %s", user_name, e)
             break
         if not out or len(out) >= len(text):
             log.warning("精簡 %s 的記憶沒有變短（第 %d 次）", user_name, attempt)
+            continue
+        if len(out) < limit * MIN_KEPT:
+            log.warning("精簡 %s 的記憶刪太多了（%d → %d 字，上限 %d），不採用（第 %d 次）",
+                        user_name, len(text), len(out), limit, attempt)
             continue
         if mc.force_traditional:
             out = await to_traditional(llm, out, user_name)
@@ -1791,6 +1813,7 @@ async def _merge_user(store: AsyncStore, cfg: AppConfig, llms: LLMPool, characte
     ids = persona_ids(cfg)
     updated = False
     for _ in range(MAX_BATCHES):
+        why = ""
         for attempt in range(1, MEMORY_RETRIES + 1):
             old = await store.get_memory(user_id)
             base = old.memory if old else None
@@ -1819,14 +1842,24 @@ async def _merge_user(store: AsyncStore, cfg: AppConfig, llms: LLMPool, characte
                 "characters": characters, "persona": characters, "user": user_name, "max_chars": mc.max_memory_chars,
                 "memory": base if base and base.strip() else "（還沒有記憶）", "messages": "\n\n".join(data)})
             try:
-                new = strip_think(await llm.complete("", [{"role": "user", "content": [text_part(prompt)]}],
-                                                     max_tokens=max(2048, mc.max_memory_chars * 3)))
+                new = drop_remarks(strip_think(await llm.complete(
+                    "", [{"role": "user", "content": [text_part(prompt)]}], max_tokens=memory_tokens(cfg), whole=True)),
+                    base or "")
+            except CutOff as e:
+                why = str(e)
+                log.warning("整理 %s 的記憶：%s，不採用（第 %d 次）", user_name, why, attempt)
+                continue
             except Exception as e:  # noqa: BLE001
                 log.warning("整理 %s 的記憶失敗（資料保留到下次）: %s", user_name, e)
                 return updated
             if not new:
                 log.warning("整理 %s 的記憶時模型沒有輸出內容（資料保留到下次）", user_name)
                 return updated
+            if len(base or "") >= 500 and len(new) < min(len(base), mc.max_memory_chars) * MIN_KEPT:
+                why = f"原本的記憶被刪掉太多（{len(base)} → {len(new)} 字）"
+                log.warning("整理 %s 的記憶：%s，不採用（第 %d 次）", user_name, why, attempt)
+                continue
+            why = ""
             if mc.force_traditional:
                 new = await to_traditional(llm, new, user_name)
             new = await fit_memory(llm, cfg, characters, user_name, new)
@@ -1837,7 +1870,7 @@ async def _merge_user(store: AsyncStore, cfg: AppConfig, llms: LLMPool, characte
                 break
             log.info("%s 的記憶在整理期間被修改了，用最新內容重新整理（第 %d 次）", user_name, attempt)
         else:
-            log.warning("%s 的記憶一直在被修改，這次先不更新，下次再整理", user_name)
+            log.warning("%s 的記憶這次先不更新，下次再整理：%s", user_name, why or "一直在被修改")
             return updated
         if len([r for r in rows if r.author_id == user_id]) < mc.batch_messages:
             return updated   # that was the last batch
