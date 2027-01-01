@@ -19,7 +19,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urljoin, urlparse
 
 import tempfiles
-from media import first_part
+from media import first_part, media_length
 from websearch import _ip_blocked
 
 log = logging.getLogger(__name__)
@@ -98,6 +98,20 @@ def _open_short(url: str) -> str:
             break
         url = clean_url(to)
     return url
+
+
+def is_short(url: str) -> bool:
+    """A link that has to be opened to know which video it is (see full_url)."""
+    return _on((urlparse(url).hostname or "").lower(), *_BILI_SHORT)
+
+
+def full_url(url: str) -> str:
+    """Blocking. The address of the video a short link stands for; the link itself when that can't be found out."""
+    try:
+        return _open_short(url)
+    except (OSError, http.client.HTTPException, ValueError) as e:
+        log.info("短網址 %s 打不開: %s", url, e)
+        return url
 
 
 class VideoProblem(Exception):
@@ -270,6 +284,11 @@ class VideoLinks:
             if seen:
                 out.video = Path(seen["filepath"]).read_bytes()
                 out.file_name = "video." + (seen.get("ext") or "mp4")
+                try:   # the site's length is rounded: the file may be a fraction of a second over
+                    if media_length(out.video) > max_seconds:
+                        out.video, out.file_name = first_part(out.video, max_seconds), "video.mp4"
+                except Exception as e:  # noqa: BLE001 - PyAV can't read it: some models still can
+                    log.info("影片 %s 沒辦法檢查長度: %s", out.title, e)
             if heard:
                 same = seen and heard["filepath"] == seen["filepath"]
                 out.sound = out.video if same else Path(heard["filepath"]).read_bytes()

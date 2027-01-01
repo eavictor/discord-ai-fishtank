@@ -1820,15 +1820,17 @@ class MainWindow(QMainWindow):
         self.b_max_images.setSuffix(" 張")
         self.b_max_images.setToolTip("每則訊息最多讀幾張圖。")
         self.b_img_side = spin(256, 4096, 64, " px")
-        self.b_img_side.setToolTip("圖片長邊超過這個大小就先縮小。")
-        f.addRow("圖片張數／縮放長邊", side_by_side((self.b_max_images, 1), (self.b_img_side, 1)))
+        self.b_img_side.setToolTip("圖片較長的那一邊超過這個大小，就等比例縮小再送給模型；比較小的圖不會放大。\n"
+                                   "調大看得清楚小字，但模型比較慢。影片截圖最多 1024，GIF 轉成的影片最多 720；\n"
+                                   "直接送給模型的影片不縮小。")
+        f.addRow("圖片張數／最大解析度", side_by_side((self.b_max_images, 1), (self.b_img_side, 1)))
         self.b_video_frames = spin(0, 16, 1, " 張")
         self.b_video_frames.setSpecialValueText("不看影片")
         self.b_video_frames.setToolTip("只能看圖的模型會收到平均分布的幾張截圖；能直接看影片的模型收到整段影片。\n"
                                        "GIF 動圖（附件、Tenor / Giphy、GIF 貼圖）也照這個張數看；\n"
                                        "設成「不看影片」時，動圖只看第一格。")
         self.b_video_mb = spin(1, 500, 5, " MB")
-        self.b_video_mb.setToolTip("上傳的影片超過這個大小就不看；影片連結超過時改送截圖。")
+        self.b_video_mb.setToolTip("送給模型的影片每段最多這麼大，超過就切成幾段；\n沒辦法切時改送截圖。")
         f.addRow("影片截圖／大小上限", side_by_side((self.b_video_frames, 1), (self.b_video_mb, 1)))
         self.b_emoji = QCheckBox("角色看得懂、也會用伺服器的自訂表情")
         f.addRow("", self.b_emoji)
@@ -1949,9 +1951,23 @@ class MainWindow(QMainWindow):
                                 "不登入任何帳號，要登入才能看的影片看不到。")
         f2.addRow("", self.w_video)
         self.w_video_min = spin(1, 60, 5, " 分鐘")
-        self.w_video_min.setToolTip("影片連結、上傳的影片、語音訊息、音訊檔都適用。比這個長時，只看（聽）前面這麼多分鐘，後面的不送。")
+        self.w_video_min.setToolTip("影片連結、上傳的影片、語音訊息、音訊檔都適用。比這個長時，只看（聽）前面這麼多分鐘，後面的不送。\n"
+                                    "超過 10 分鐘的影片會自動切成幾段送給模型（Basalt 每段最長只收 10 分鐘）。")
         f2.addRow("影片、錄音最長", self.w_video_min)
-        f2.addRow("", hint("超過的部分會截掉，只送前面這段給模型。按「儲存設定」後馬上套用，不用重新啟動。"))
+        f2.addRow("", hint("超過的部分會截掉，只送前面這段給模型。按「儲存設定」後馬上套用，不用重新啟動。\n"
+                               "超過 10 分鐘的影片會自動分段送；影片越長，回覆越慢。"))
+        self.w_long_video = QComboBox()
+        self.w_long_video.addItem("一段一段看（建議，較省記憶體）", "queue")
+        self.w_long_video.addItem("一次全部送（較快，較吃記憶體）", "together")
+        self.w_long_video.setToolTip("影片超過 10 分鐘會切成幾段，只影響能直接看影片的模型。\n"
+                                     "一段一段看：模型每次只看一段、先記下內容，全部看完再回答；同時有好幾支影片也會排隊。\n"
+                                     "一次全部送：所有段落放在同一次請求，模型能直接對照前後畫面。")
+        f2.addRow("長影片怎麼看", self.w_long_video)
+        self.w_video_keep = spin(0, 168, 1, " 小時")
+        self.w_video_keep.setSpecialValueText("不保留")
+        self.w_video_keep.setToolTip("這段時間內再問同一支影片，直接用上次看過的結果，不重新下載、不重看；所有角色共用。\n"
+                                     "影片連結和上傳的影片都適用。關掉程式就會清掉。")
+        f2.addRow("看過的影片保留多久", self.w_video_keep)
         self.w_page_chars = spin(500, 50000, 500, " 字")
         f2.addRow("每個網頁最多取多少字", self.w_page_chars)
         self.w_timeout = dspin(3, 120, 1, 0, " 秒")
@@ -3036,6 +3052,8 @@ class MainWindow(QMainWindow):
         self.w_max_links.setValue(wc.max_links)
         self.w_video.setChecked(wc.video_links)
         self.w_video_min.setValue(wc.video_max_minutes)
+        self._set_combo_data(self.w_long_video, wc.long_video)
+        self.w_video_keep.setValue(wc.video_keep_hours)
         self.w_page_chars.setValue(wc.max_page_chars)
         self.w_timeout.setValue(wc.timeout)
         self.w_private.setChecked(wc.allow_private_hosts)
@@ -3123,6 +3141,8 @@ class MainWindow(QMainWindow):
                     "max_links": self.w_max_links.value(),
                     "video_links": self.w_video.isChecked(),
                     "video_max_minutes": self.w_video_min.value(),
+                    "long_video": self.w_long_video.currentData(),
+                    "video_keep_hours": self.w_video_keep.value(),
                     "max_page_chars": self.w_page_chars.value(),
                     "timeout": self.w_timeout.value(),
                     "allow_private_hosts": self.w_private.isChecked(),

@@ -155,8 +155,9 @@ def media_length(raw: bytes) -> float:
 
 
 def first_part(raw: bytes, seconds: float) -> bytes:
-    """Blocking. The first `seconds` of an audio or video file, not re-encoded: an MP4 when there is a picture. The
-    end of `raw` may be missing (a download that was stopped). Raises when it can't be cut."""
+    """Blocking. The first `seconds` of an audio or video file, never more (model servers refuse even a fraction of a
+    second over their limit), not re-encoded: an MP4 when there is a picture. The end of `raw` may be missing (a
+    download that was stopped). Raises when it can't be cut."""
     import av  # type: ignore
 
     def cut(sound: bool) -> bytes:
@@ -173,7 +174,8 @@ def first_part(raw: bytes, seconds: float) -> bytes:
                         at = packet.dts if packet.dts is not None else packet.pts
                         if at is None or packet.stream.index in done:
                             continue
-                        if float(at * packet.time_base) >= seconds:
+                        end = max(at, packet.pts or at) + (packet.duration or 0)   # when it stops being shown / heard
+                        if float(end * packet.time_base) > seconds:
                             done.add(packet.stream.index)
                             if len(done) == len(streams):
                                 break
@@ -191,6 +193,76 @@ def first_part(raw: bytes, seconds: float) -> bytes:
         return cut(True)
     except Exception:  # noqa: BLE001 - e.g. a sound format MP4 can't hold; it is listened to separately anyway
         return cut(False)
+
+
+PIECE_SECONDS = 600     # Basalt refuses a longer video, but takes several in one request
+MAX_PIECES = 12
+MAX_PIECES_BYTES = 200 * 1024 * 1024   # all of them together
+
+
+def video_pieces(raw: bytes, max_bytes: float) -> list[tuple[float, float, str]]:
+    """Blocking. A video that is too long or too big to send whole, as MP4s of at most PIECE_SECONDS and `max_bytes`
+    each: [(start second, end second, base64)]. Not re-encoded, so every piece starts at a key frame. [] when it can
+    go as it is, or can't be divided like that."""
+    import av  # type: ignore
+    if len(raw) <= max_bytes and media_length(raw) <= PIECE_SECONDS:
+        return []
+    if len(raw) > MAX_PIECES_BYTES:
+        return []
+    with av.open(io.BytesIO(raw)) as box:
+        stream = box.streams.video[0]
+        base = stream.time_base
+        # runs of frames between key frames: [first dts, last end, bytes, packets]
+        runs: list[list] = []
+        for p in box.demux(stream):
+            if p.dts is None:
+                continue
+            if p.is_keyframe or not runs:
+                runs.append([p.dts, p.dts, 0, []])
+            run = runs[-1]
+            run[1] = max(run[1], max(p.dts, p.pts if p.pts is not None else p.dts) + (p.duration or 0))
+            run[2] += p.size + 64   # the file's own index takes a little per frame
+            run[3].append(p)
+
+        def divide(seconds: float) -> list[list[list]]:
+            groups: list[list[list]] = []
+            size = 0
+            for run in runs:
+                if groups and float((run[1] - groups[-1][0][0]) * base) <= seconds and size + run[2] <= max_bytes:
+                    groups[-1].append(run)
+                    size += run[2]
+                else:
+                    groups.append([run])
+                    size = run[2]
+            return groups
+
+        groups = divide(PIECE_SECONDS)
+        # pieces of about the same length instead of full ones and a scrap at the end
+        total = float((max(r[1] for r in runs) - runs[0][0]) * base)
+        for share in (1.02, 1.1, 1.25):
+            even = divide(min(PIECE_SECONDS, total / len(groups) * share))
+            if len(even) == len(groups):
+                groups = even
+                break
+        if len(groups) > MAX_PIECES:
+            return []
+        out, origin = [], runs[0][0]
+        for group in groups:
+            first, last, buf = group[0][0], max(r[1] for r in group), io.BytesIO()
+            if float((last - first) * base) > PIECE_SECONDS:   # no key frame for that long
+                return []
+            with av.open(buf, "w", format="mp4") as mp4:
+                to = mp4.add_stream_from_template(stream)
+                for run in group:
+                    for p in run[3]:
+                        p.dts, p.pts = p.dts - first, (p.pts if p.pts is not None else p.dts) - first
+                        p.stream = to
+                        mp4.mux(p)
+            if buf.tell() > max_bytes:
+                return []
+            out.append((float((first - origin) * base), float((last - origin) * base),
+                        base64.b64encode(buf.getvalue()).decode()))
+        return out
 
 
 def video_frames(raw: bytes, count: int, max_side: int = 1024) -> list[tuple[float, str, str]]:

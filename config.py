@@ -70,6 +70,10 @@ class WebConfig(BaseModel):
     tools_when_interjecting: bool = False
     video_links: bool = True              # links to videos (YouTube, ...) are watched, with yt-dlp
     video_max_minutes: int = 10           # of longer videos and recordings only this much is used
+    # a video over 10 minutes is divided: queue = the model watches one piece at a time and takes notes (easy on
+    # memory); together = all pieces in one request (quicker)
+    long_video: Literal["queue", "together"] = "queue"
+    video_keep_hours: int = 24            # a video that was watched isn't watched again for this long; 0 = every time
     allow_private_hosts: bool = False     # allow reading localhost / LAN addresses (unsafe on public servers)
     # headless browser (Playwright) for pages that need JavaScript: off / fallback (when plain reading fails) / always
     browser_mode: Literal["off", "fallback", "always"] = "fallback"
@@ -187,7 +191,7 @@ class BehaviorConfig(BaseModel):
     max_images: int = 4
     image_max_side: int = 1568
     video_frames: int = 6              # frames taken from a video for models that only see images; 0 = ignore videos
-    max_video_mb: int = 20             # larger videos are not downloaded
+    max_video_mb: int = 20             # of a video sent whole; longer or bigger ones go in pieces up to this size
     server_emojis: bool = True         # characters read :name: and may use this server's custom emoji
     describe_emojis: bool = True       # the vision model looks at each emoji picture once and describes it
     emoji_list_limit: int = 500        # at most this many emoji names go into the system prompt (0-500, 0 = none)

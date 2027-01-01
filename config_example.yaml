@@ -372,6 +372,8 @@ web:
   video_links: true           # 看使用者貼的影片連結（YouTube、Bilibili 等，用 yt-dlp）
   search_keep_minutes: 10     # 這段時間內搜一樣的關鍵字，共用上次的結果；0 = 不保留
   video_max_minutes: 10       # 更長的影片、錄音只看（聽）前面這麼多分鐘
+  video_keep_hours: 24        # 看過的影片保留幾小時，這段時間內再問不重看；0 = 每次重看
+  long_video: queue           # 超過 10 分鐘的影片：queue = 一段一段看（較省記憶體）；together = 一次全部送
 
 # 語音辨識：聽語音訊息、音訊檔、影片的聲音
 transcription:

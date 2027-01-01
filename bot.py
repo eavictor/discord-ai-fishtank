@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import logging
 from concurrent.futures import ThreadPoolExecutor
 import random
@@ -27,13 +28,14 @@ import aiohttp
 import discord
 
 import emojis
-from config import AppConfig, PersonaConfig
+from config import AppConfig, PersonaConfig, ProviderConfig
 from llm import CutOff, LLMPool, has_tool_markup, image_part, strip_think, strip_tool_markup, text_part, video_part
-from media import (ONLY_FIRST, Transcriber, download, first_part, is_audio, is_image, is_video, media_length,
-                   numbered_sheet, prepare_animated, prepare_image, prepare_video, video_media_type)
+from media import (MAX_PIECES_BYTES, ONLY_FIRST, Transcriber, download, first_part, is_audio, is_image, is_video,
+                   media_length, numbered_sheet, prepare_animated, prepare_image, prepare_video, video_media_type,
+                   video_pieces)
 from store import LIMIT_UNIT_NAMES, LIMIT_UNITS, AsyncStore, MessageRow, Store
 from mcp_tools import McpManager
-from video_links import VideoLinks, VideoProblem, clean_url
+from video_links import VideoLinks, VideoProblem, clean_url, full_url, is_short
 from websearch import WebTools, extract_urls
 
 log = logging.getLogger(__name__)
@@ -93,17 +95,29 @@ def describe_attachments(message: discord.Message) -> str:
     return " ".join(notes)
 
 
+PIECE_PROMPT = ("這是影片「{name}」的第 {i} 段（共 {n} 段），是原片的 {start}～{end}。請用繁體中文照時間順序，記下畫面上的重點："
+                "人物、動作、場景，以及重要的文字和數字，每條開頭寫大約在原片的幾分幾秒。"
+                "從頭到尾都要涵蓋，最多 8 條，總共 300 字以內。只寫你看到的，不要猜，也不要加評論。看不到畫面就只回答「看不到」。")
+NOT_HEARD = "沒有辨識成功"
+PIECE_TOKENS = 2048       # output limit for the notes on one piece (thinking counts too)
+
+
 def _moving(media_type: str, b64: str, name: str, shots: list, sheet: tuple | None, kind: str,
             note: str = "") -> dict:
     """A video / animated-GIF part from prepare_video / prepare_animated output: frames carry their time
     (m:ss for videos, seconds for GIFs, which are only a few seconds long)."""
     frames: list[dict] = []
     for t, mt, data in shots:
-        stamp = f"{t:.1f} 秒" if kind == "動圖" else f"{int(t) // 60}:{int(t) % 60:02d}"
+        stamp = f"{t:.1f} 秒" if kind == "動圖" else _mmss(t)
         frames += [text_part(f"（{stamp}）"), image_part(mt, data)]
     part = video_part(media_type, b64, name, frames, image_part(*sheet) if sheet else None, kind, note)
     part["still"] = image_part(shots[0][1], shots[0][2]) if shots else None
+    part["times"] = [t for t, _, _ in shots]
     return part
+
+
+def _mmss(seconds: float) -> str:
+    return f"{int(seconds) // 60}:{int(seconds) % 60:02d}"
 
 
 # the transcript in a stored message, and how many minutes it covers when the recording was longer
@@ -129,6 +143,67 @@ class _Bounded(OrderedDict):
         super().__setitem__(key, value)
         while len(self) > self.size:
             self.popitem(last=False)
+
+
+class SeenVideos:
+    """Videos that were watched, by what they are (link or file content) and the settings that shape the result:
+    key -> Task[(..., part or None, keep)]. Kept `hours()` long, the oldest dropped first when they take too much room."""
+    MAX_ITEMS = 100
+    MAX_SIZE = 300 * 1024 * 1024   # characters of base64, so about as many bytes
+
+    def __init__(self, hours: Callable[[], float]):
+        self.hours = hours
+        self._kept: OrderedDict = OrderedDict()   # key -> (when, task)
+
+    @staticmethod
+    def _part(task: asyncio.Task) -> dict | None:
+        if not task.done() or task.cancelled() or task.exception():
+            return None
+        return next((x for x in task.result() if isinstance(x, dict)), None)
+
+    @classmethod
+    def _size(cls, task: asyncio.Task) -> int:
+        part = cls._part(task)
+        if part is None:
+            return 0
+        blobs = [part["data"], *(p[2] for p in part.get("pieces") or ())]
+        return sum(map(len, {id(b): b for b in blobs}.values())) + sum(len(f.get("data", "")) for f in part["frames"])
+
+    def get(self, key) -> asyncio.Task | None:
+        when, task = self._kept.get(key, (0.0, None))
+        if task is not None and task.done() and time.monotonic() - when >= self.hours() * 3600:
+            self.drop(key, task, in_use=True)
+            return None
+        return task
+
+    def put(self, key, task: asyncio.Task) -> None:
+        self._kept[key] = (time.monotonic(), task)
+        self.trim()
+
+    def drop(self, key, task: asyncio.Task, in_use: bool = False) -> None:
+        """Forget it. Messages that point to it look again next time; its big data goes now unless it's `in_use`."""
+        if self._kept.get(key, (0, None))[1] is not task:
+            return
+        del self._kept[key]
+        part = self._part(task)
+        if part and in_use:
+            part["dropped"] = True
+        elif part and part["data"]:
+            part.update(data="", pieces=None, dropped=True)
+
+    def trim(self) -> None:
+        now, limit = time.monotonic(), self.hours() * 3600
+        for key, (when, task) in list(self._kept.items()):
+            if task.done() and now - when >= limit:
+                self.drop(key, task, in_use=now - when < 3600)   # a reply may be using it (when nothing is kept)
+        sizes = {key: self._size(task) for key, (_, task) in self._kept.items()}
+        total = sum(sizes.values())
+        for key, (_, task) in list(self._kept.items())[:-1]:   # never the newest
+            if len(self._kept) <= self.MAX_ITEMS and total <= self.MAX_SIZE:
+                break
+            if task.done():
+                total -= sizes[key]
+                self.drop(key, task)
 
 
 class ReplySlots:
@@ -175,6 +250,7 @@ class Hub:
     def __init__(self, cfg: AppConfig, store: Store, llms: LLMPool):
         self.cfg = cfg
         self.store = store
+        self._piece_lock = asyncio.Lock()                       # see watched()
         self.db = AsyncStore(store)                         # every database call from the loop goes through here
         self.llms = llms
         self.slots = ReplySlots(lambda: self.cfg.behavior.parallel_replies)
@@ -195,7 +271,7 @@ class Hub:
         self._tasks: set[asyncio.Task] = set()
         self._video_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="video")   # frames + base64
         self._link_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="videolink")   # yt-dlp downloads
-        self._linked: _Bounded = _Bounded(8)              # video link -> Task[(text, video part or None)]
+        self._seen = SeenVideos(lambda: self.cfg.web.video_keep_hours)
         self._emoji_notes: dict[int, str] = {}            # custom emoji id -> what its picture shows
         self._emoji_bad: set[int] = set()                 # emoji whose picture couldn't be downloaded
         self._emoji_lock = asyncio.Lock()
@@ -402,6 +478,9 @@ class Hub:
     def media(self, message: discord.Message, want_images: bool = True) -> asyncio.Task:
         key = (message.id, want_images, self.cfg.web.video_max_minutes)   # another limit: look at it again
         task = self._media.get(key)
+        if task and task.done() and not task.cancelled() and not task.exception() \
+                and any(p.get("dropped") for p in task.result()):
+            task = None
         if task is None:
             task = self.spawn(self._process_media(message, want_images))
             self._media[key] = task
@@ -463,17 +542,45 @@ class Hub:
         """A video attachment: the whole file (for models that take video) plus frames (for the rest)."""
         bc = self.cfg.behavior
         name = a.filename
-        if bc.video_frames <= 0 or a.size > bc.max_video_mb * 1024 * 1024:
+        if bc.video_frames <= 0 or a.size > MAX_PIECES_BYTES:
             if bc.video_frames > 0:
-                log.info("影片 %s 有 %.1f MB，超過上限 %d MB，不讀", name, a.size / 1048576, bc.max_video_mb)
+                log.info("影片 %s 有 %.1f MB，超過上限 %d MB，不讀", name, a.size / 1048576, MAX_PIECES_BYTES // 1048576)
             return video_part("", "", name)   # no data, no frames: the model is told it can't see it
         raw = await a.read()
-        limit, kind, note = self.cfg.web.video_max_minutes, video_media_type(name, a.content_type), ""
+        what = await asyncio.to_thread(lambda: hashlib.sha256(raw).hexdigest())   # the same file posted again
+        part, _ = await self._once(("file", what, *self._video_settings()),
+                                   lambda: self._watch_file(raw, name, video_media_type(name, a.content_type)))
+        return part
+
+    def _video_settings(self) -> tuple:
+        bc, wc = self.cfg.behavior, self.cfg.web
+        return (bc.video_frames, bc.max_video_mb, wc.video_max_minutes, wc.long_video, self.transcriber)
+
+    async def _once(self, key: tuple, watch: Callable) -> tuple:
+        """What `watch()` returns, from the last time if that isn't long ago. Its last item says whether to keep it."""
+        task = self._seen.get(key)
+        if task is None:
+            task = self.spawn(watch())
+            self._seen.put(key, task)
+        try:
+            result = await asyncio.shield(task)
+        except Exception:
+            self._seen.drop(key, task)
+            raise
+        if result[-1]:
+            self._seen.trim()   # now its size is known
+        else:
+            self._seen.drop(key, task, in_use=True)   # the next one to ask tries again
+        return result
+
+    async def _watch_file(self, raw: bytes, name: str, kind: str) -> tuple[dict, bool]:
+        limit, note = self.cfg.web.video_max_minutes, ""
         try:
             length = await asyncio.to_thread(media_length, raw)
-            if length > limit * 60 + 1:
+            if length > limit * 60:
                 raw = await asyncio.to_thread(first_part, raw, limit * 60)
                 kind = "video/mp4"
+            if length > limit * 60 + 1:   # less than that isn't worth mentioning
                 note = (f"[系統提醒] 影片「{name}」長 {int(length) // 60}:{int(length) % 60:02d}，超過你能看的長度上限，"
                         f"所以你只看了前 {limit} 分鐘；後面的沒有看，不知道內容，不要猜。"
                         f"回覆時要順便告訴對方你只看了前 {limit} 分鐘。")
@@ -482,18 +589,75 @@ class Hub:
             log.info("影片 %s 沒辦法檢查或截短: %s", name, e)
         part, sound = await asyncio.gather(self._watch(raw, name, kind), self._hear(raw, name))
         part["sound"] = "\n".join(filter(None, (note, sound)))
-        return part
+        return part, NOT_HEARD not in sound
 
     async def _watch(self, raw: bytes, name: str, media_type: str) -> dict:
-        """The picture side of a video. One over the size limit (a linked video) goes as frames only."""
+        """The picture side of a video. A long or big one is divided into pieces; if that can't be done and it is
+        over the size limit, it goes as frames only."""
         bc = self.cfg.behavior
+        pieces: list = []
+        if any(p.supports_video for p in self.cfg.providers):
+            try:
+                pieces = await asyncio.get_running_loop().run_in_executor(
+                    self._video_pool, video_pieces, raw, bc.max_video_mb * 1024 * 1024)
+            except Exception as e:  # noqa: BLE001 - PyAV can't read or divide it
+                log.info("影片 %s 沒辦法分段: %s", name, e)
         # decoding and base64 of a video take seconds of CPU: done on the video threads, never on the event loop
         b64, shots, sheet, err, _ = await asyncio.get_running_loop().run_in_executor(
             self._video_pool, prepare_video, raw, bc.video_frames, min(bc.image_max_side, 1024), False,
-            bc.max_video_mb * 1024 * 1024)
+            0 if pieces else bc.max_video_mb * 1024 * 1024)
         if err:
             log.warning("影片 %s 截圖失敗（只有能直接看影片的模型看得到）: %s", name, err)
-        return _moving(media_type, b64, name, shots, sheet, "影片")
+        if not pieces:
+            return _moving(media_type, b64, name, shots, sheet, "影片")
+        log.info("影片 %s 分成 %d 段送", name, len(pieces))
+        part = _moving("video/mp4", pieces[0][2], name, shots, sheet, "影片")
+        part["pieces"] = pieces
+        return part
+
+    async def watched(self, part: dict, provider: ProviderConfig) -> dict:
+        """A long video for this model. Unless the owner wants all pieces sent together, the model watches them one
+        at a time and takes notes; the reply then gets the notes and the frames. Shared by all characters."""
+        if (not part.get("pieces") or self.cfg.web.long_video != "queue" or provider.type != "openai"
+                or not (provider.supports_video and provider.supports_vision)):
+            return part
+        task = part.get("watching")
+        if task is None:
+            task = part["watching"] = self.spawn(self._watch_pieces(part, part["pieces"], provider))
+        try:
+            notes, complete = await asyncio.shield(task)
+        finally:
+            if task.done() and part.get("watching") is task:
+                part["watching"] = None
+        seen = {"data": "", "pieces": None, "notes": notes}
+        if complete:
+            part.update(seen)   # from now on everyone gets the notes, and the video itself can go
+        return {**part, **seen}   # else the next one to ask tries again
+
+    async def _watch_pieces(self, part: dict, pieces: list, provider: ProviderConfig) -> tuple[str, bool]:
+        """(notes on all pieces, whether every piece was seen)."""
+        llm, n, name = self.llms.get(provider), len(pieces), part["name"]
+        lines, complete = [f"[影片「{name}」太長，你分 {n} 段看完了，這是你照時間順序記下的畫面內容：]"], True
+        for i, (start, end, data) in enumerate(pieces, 1):
+            span = f"{_mmss(start)}～{_mmss(end)}"
+            # frames from this piece only, in case the server refuses the video
+            frames = [p for k, t in enumerate(part["times"]) if start <= t < end for p in part["frames"][2 * k:2 * k + 2]]
+            clip = video_part("video/mp4", data, name, frames)
+            async with self._piece_lock:   # one piece at a time, whoever asked and whatever the video
+                began = time.time()
+                try:
+                    text = strip_think(await llm.complete("", [{"role": "user", "content": [clip, text_part(
+                        PIECE_PROMPT.format(name=name, i=i, n=n, start=_mmss(start), end=_mmss(end)))]}],
+                        max_tokens=max(PIECE_TOKENS, provider.max_tokens), temperature=0.3))
+                except Exception as e:  # noqa: BLE001 - the other pieces are still worth it
+                    log.warning("影片 %s 第 %d/%d 段沒看成: %s", name, i, n, e)
+                    text = ""
+            if text:
+                log.info("🎬 影片 %s 第 %d/%d 段看完（%.1f 秒）", name, i, n, time.time() - began)
+            else:
+                complete = False
+            lines.append(f"【{span}】\n{text or '（這段沒有看成，不知道內容，不要猜）'}")
+        return "\n".join(lines), complete
 
     async def _hear(self, raw: bytes, name: str) -> str:
         """What is said in a video, as a line for the model; "" when speech recognition is off."""
@@ -505,7 +669,7 @@ class Hub:
             text = await self.transcriber.transcribe(raw, limit * 60)
         except Exception as e:  # noqa: BLE001 - the picture is still worth answering
             log.warning("影片 %s 的聲音辨識失敗: %s", name, e)
-            return f"[影片「{name}」的聲音沒有辨識成功，你不知道裡面說了什麼；被問到就老實說聽不到，不要猜。]"
+            return f"[影片「{name}」的聲音{NOT_HEARD}，你不知道裡面說了什麼；被問到就老實說聽不到，不要猜。]"
         if not text:
             return f"[影片「{name}」裡沒有聽到有人說話。]"
         log.info("🎧 影片 %s 的聲音轉成 %d 字（%.1f 秒）", name, len(text), time.time() - started)
@@ -529,14 +693,9 @@ class Hub:
         if not (self.cfg.web.enabled and self.cfg.web.video_links):
             return "", None
         url = clean_url(url)   # the same video pasted in another shape isn't fetched again
-        key = (url, self.cfg.behavior.video_frames, self.cfg.web.video_max_minutes, self.transcriber)
-        task = self._linked.get(key)
-        if task is None:
-            task = self.spawn(self._watch_link(url))
-            self._linked[key] = task
-        text, part, keep = await asyncio.shield(task)
-        if not keep and self._linked.get(key) is task:
-            del self._linked[key]   # failed: the next one to ask tries again
+        if is_short(url):   # every share gets its own short link
+            url = await asyncio.get_running_loop().run_in_executor(self._link_pool, full_url, url)
+        text, part, _ = await self._once((url, *self._video_settings()), lambda: self._watch_link(url))
         return text, part
 
     async def _watch_link(self, url: str) -> tuple[str, dict | None, bool]:
@@ -571,7 +730,8 @@ class Hub:
         if v.sound:
             lines.append(done[-1])
         log.info("🎬 看影片連結：%s（%s，%.1f 秒）", v.title, url, time.time() - started)
-        return "\n".join(lines), done[0] if v.video else None, True
+        keep = bool(v.video or v.sound) and not (v.sound and NOT_HEARD in done[-1])   # a live stream ends some time
+        return "\n".join(lines), done[0] if v.video else None, keep
 
     async def _picture(self, raw: bytes, name: str) -> dict:
         """An image. An animated one (GIF, animated WebP / APNG, GIF sticker) is read like a short video:
@@ -1216,14 +1376,19 @@ class FishtankBot(discord.Client):
                         seen += await asyncio.shield(self.hub.media(ref))
                         if not about:
                             _, about, clip = await self.hub.linked_video(ref)
-                    return seen + ([clip] if clip else []), link, about
+                    seen += [clip] if clip else []
+                    first = next((i for i, p in enumerate(seen) if p["type"] == "video"), None)   # the one shown whole
+                    if first is not None:
+                        seen[first] = await self.hub.watched(
+                            seen[first], cfg.provider_for("interject" if interject else "chat", persona))
+                    return seen, link, about
 
                 if cfg.behavior.show_typing and not interject:
                     async with channel.typing():   # downloading and listening to a video can take a while
                         images, video_link, video_text = await look()
                 else:
                     images, video_link, video_text = await look()
-                sounds = [p["sound"] for p in images if p.get("sound")]
+                sounds = [p[k] for p in images for k in ("notes", "sound") if p.get(k)]
                 # one video / GIF per reply; any further GIF shows as its first picked frame instead
                 videos = [p for p in images if p["type"] == "video"]
                 stills = [p["still"] for p in videos[1:] if p.get("still")]

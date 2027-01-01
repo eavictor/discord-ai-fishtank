@@ -98,9 +98,13 @@ def video_part(media_type: str, data_b64: str, name: str = "", frames: list[dict
     """A whole video. `frames` (image parts with time labels) stand in for it on models that cannot take video;
     `sheet` (all frames in one image) where the server takes only a few images per request.
     `kind` names it to the model: 影片, or 動圖 for an animated GIF / sticker. `note` goes along with the video
-    itself (e.g. that a short GIF was slowed down)."""
+    itself (e.g. that a short GIF was slowed down). A long video also gets "pieces" (see media.video_pieces)."""
     return {"type": "video", "media_type": media_type, "data": data_b64, "name": name, "frames": frames or [],
             "sheet": sheet, "kind": kind, "note": note}
+
+
+def _clock(seconds: float) -> str:
+    return f"{int(seconds) // 60}:{int(seconds) % 60:02d}"
 
 
 def media_for(parts: list[dict], native_video: bool, max_images: int = 0) -> list[dict]:
@@ -115,6 +119,13 @@ def media_for(parts: list[dict], native_video: bool, max_images: int = 0) -> lis
         if native_video and p["data"]:
             if p.get("note"):
                 out.append(text_part(p["note"]))
+            if p.get("pieces"):
+                name, n = f"{p.get('kind', '影片')}「{p['name']}」", len(p["pieces"])
+                out.append(text_part(f"[{name}太長，依時間順序切成 {n} 段，是同一部影片：]"))
+                for i, (start, end, data) in enumerate(p["pieces"], 1):
+                    out.append(text_part(f"[第 {i} 段，原片的 {_clock(start)}～{_clock(end)}：]"))
+                    out.append({**p, "data": data, "pieces": None})
+                continue
             out.append(dict(p))   # frames stay along: used if the server refuses the video
             continue
         shots = sum(f["type"] == "image" for f in p["frames"])
