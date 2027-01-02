@@ -1299,14 +1299,19 @@ class FishtankBot(discord.Client):
         for w in self.persona.forbidden_words:
             if w and w in reply:
                 problems.append(f"說了禁止用語「{w}」")
-        mine = URL_RE.sub(" ", reply)   # links are not anyone's words: a shared "https://www." is not copying
+        # links and emoji are not anyone's words: a shared "https://www." or ":name:" is not copying. Each side
+        # gets its own filler, so the words around them don't count as one long match either
+        mine = [m[0] for m in PARROT_UNIT_RE.finditer(emojis.without(URL_RE.sub("\x01", reply), "\x01"))]
         for row in [r for r in history if r.author_id != self.user.id][-PARROT_LOOKBACK:]:
-            text = URL_RE.sub(" ", row.content).strip()
-            if len(text) < PARROT_MIN_CHARS:
+            text = emojis.without(URL_RE.sub("\x02", row.content), "\x02").strip()
+            units = list(PARROT_UNIT_RE.finditer(text))
+            if len(units) < PARROT_MIN_UNITS:
                 continue
-            m = SequenceMatcher(None, mine, text, autojunk=False).find_longest_match(0, len(mine), 0, len(text))
-            if m.size >= PARROT_MIN_CHARS:
-                problems.append(f"照抄了{row.author_name}說的「{text[m.b:m.b + m.size]}」")
+            theirs = [u[0] for u in units]
+            m = SequenceMatcher(None, mine, theirs, autojunk=False).find_longest_match(0, len(mine), 0, len(theirs))
+            if m.size >= PARROT_MIN_UNITS:
+                copied = text[units[m.b].start():units[m.b + m.size - 1].end()]
+                problems.append(f"照抄了{row.author_name}說的「{copied}」")
                 break
         return problems
 
@@ -1657,7 +1662,11 @@ async def run_bot(bot: FishtankBot, token: str) -> str:
 
 
 PARROT_LOOKBACK = 12   # how many recent messages by others the copy check looks at
-PARROT_MIN_CHARS = 12  # copying this many characters in a row counts as parroting
+PARROT_MIN_UNITS = 12  # copying this many characters in a row counts as parroting; see PARROT_UNIT_RE
+# what counts as one: a whole word where words are spelled with letters (else a name like "kernel panic" would be
+# copying), a single character in Chinese and the like; spaces don't count
+_LETTERS = r"[A-Za-z0-9\u00c0-\u024f\u0370-\u052f]+"
+PARROT_UNIT_RE = re.compile(rf"{_LETTERS}(?:['’._-]{_LETTERS})*|\S")
 MEMORY_RETRIES = 3     # how many times to redo a merge when the note was edited while the AI was working
 MAX_BATCHES = 50       # safety stop for one user's backlog in a single run
 MIN_KEPT = 0.6         # a rewritten note shorter than this share of what it should be has lost things

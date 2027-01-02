@@ -1778,7 +1778,7 @@ class MainWindow(QMainWindow):
         form.addRow("", self.a_mcp_empty)
         self.a_prompt = QPlainTextEdit()
         form.addRow("角色描述\n（system prompt）", self.a_prompt)
-        form.addRow(hint("鎖定時，回覆送出前會檢查：用了別人的口頭禪、禁止用語，或照抄別人最近說的話（連續 12 字以上），"
+        form.addRow(hint("鎖定時，回覆送出前會檢查：用了別人的口頭禪、禁止用語，或照抄別人最近說的話（連續 12 字以上，英文一個單字算一字），"
                          "就請模型重寫一次；重寫後還有別人的口頭禪就直接拿掉。"))
         form.addRow(hint("寫下角色的外型、個性、口頭禪、說話方式、世界觀、禁忌等。程式會自動在後面附上聊天環境、"
                          "其他角色、對使用者的記憶與當下任務，不用自己寫。\n"

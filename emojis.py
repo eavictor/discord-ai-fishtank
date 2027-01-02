@@ -7,10 +7,12 @@ emoji the server actually has. A reply may also carry `[反應: 😂 :name:]`, w
 from __future__ import annotations
 
 import re
+import unicodedata
 
 CUSTOM_RE = re.compile(r"<(a?):(\w{2,32}):(\d{15,25})>")
 # :name: not already inside <:name:id> / <a:name:id>, and not a time like 12:30:45
-_SHORT_RE = re.compile(r"(?<![<\w:]):(\w{2,32}):(?![\w>])")
+# (ASCII: Discord's names are, and Chinese right before or after one is not part of it)
+_SHORT_RE = re.compile(r"(?<![<\w]):(\w{2,32}):(?![\w>])", re.ASCII)
 _REACT_RE = re.compile(r"[\[［【]\s*(?:反應|reaction|react)\s*[:：]\s*([^\]］】\n]{1,80})[\]］】]", re.I)
 MAX_REACTIONS = 3
 
@@ -18,6 +20,13 @@ MAX_REACTIONS = 3
 def readable(text: str) -> str:
     """`<:name:id>` -> `:name:`."""
     return CUSTOM_RE.sub(r":\2:", text or "")
+
+
+def without(text: str, gap: str = " ") -> str:
+    """The text with every emoji, `:name:` or Unicode, replaced by `gap`."""
+    text = _SHORT_RE.sub(gap, readable(text))
+    # So: the pictures; Sk: skin tones; the rest joins or styles them
+    return "".join(gap if unicodedata.category(c) in ("So", "Sk") or c in "\u200d\ufe0f\u20e3" else c for c in text)
 
 
 def image_url(emoji_id: int, animated: bool = False) -> str:
